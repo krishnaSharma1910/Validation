@@ -256,9 +256,10 @@ class StampReader:
 
 
 # OCR sometimes clips "Lat" to "at" or reads the decimal point as a space.
-LAT_RE = re.compile(r"\bL?at\b[^\d\-]*(-?\d{1,3})[.,\s](\d{3,})", re.I)
-LONG_RE = re.compile(r"\bL?ong\b[^\d\-]*(-?\d{1,3})[.,\s](\d{3,})", re.I)
-COORD_LINE_RE = re.compile(r"\b(L?at|L?ong)\b\s*-?\d", re.I)
+# OCR may also drop the space after "Lat" ("Lat12.345"), so require only a non-letter after it.
+LAT_RE = re.compile(r"\bL?at(?![a-z])[^\d\-]*(-?\d{1,3})[.,\s](\d{3,})", re.I)
+LONG_RE = re.compile(r"\bL?ong(?![a-z])[^\d\-]*(-?\d{1,3})[.,\s](\d{3,})", re.I)
+COORD_LINE_RE = re.compile(r"\b(L?at|L?ong)(?![a-z])\s*-?\d", re.I)
 DATE_RE = re.compile(r"\b(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})\b")
 TIME_RE = re.compile(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\s*(AM|PM)?", re.I)
 TZ_RE = re.compile(r"GMT\s*([+\-]\s*\d{1,2}:?\d{2})", re.I)
@@ -523,28 +524,41 @@ def expected_headcount(batch: Batch | None, cfg: dict) -> tuple[float | None, st
     return learners, f"{learners} {what}"
 
 
+def allowed_difference(reference: float, cfg: dict) -> float:
+    """People allowed either side of a reference count: tolerance, or tolerance_pct of it if larger."""
+    hc = cfg["checks"]["headcount"]
+    pct = hc.get("tolerance_pct")
+    return max(hc["tolerance"], pct / 100 * reference) if pct else hc["tolerance"]
+
+
+def count_agrees(count: float, low: float, high: float, cfg: dict) -> bool:
+    """True if `count` is within tolerance of the range low..high (low == high for a single number)."""
+    return low - allowed_difference(low, cfg) <= count <= high + allowed_difference(high, cfg)
+
+
 def headcount_confidence(res: HeadcountResult, cfg: dict) -> str:
     hc = cfg["checks"]["headcount"]
     gap = abs(res.face_count - res.body_count)
-    if gap <= hc["tolerance"]:
+    bigger = max(res.face_count, res.body_count)
+    if gap <= allowed_difference(bigger, cfg):
         return "High"
-    if gap <= max(hc["tolerance"], hc["medium_confidence_frac"] * max(res.face_count, res.body_count)):
+    if gap <= max(allowed_difference(bigger, cfg), hc["medium_confidence_frac"] * bigger):
         return "Medium"
     return "Low"
 
 
 def check_headcount(res: HeadcountResult, batch: Batch | None, cfg: dict) -> Check:
-    tol = cfg["checks"]["headcount"]["tolerance"]
     counts = (f"Face detector: {res.face_count}, person detector: {res.body_count}, "
               f"combined: {res.combined_count}.")
-    if abs(res.face_count - res.body_count) > tol:
-        return Check(FLAG, f"The two methods disagree by more than ±{tol} ({counts}) "
+    if not count_agrees(res.face_count, res.body_count, res.body_count, cfg):
+        tol = allowed_difference(res.body_count, cfg)
+        return Check(FLAG, f"The two methods disagree by more than ±{tol:g} ({counts}) "
                            f"Count by hand using the annotated image.")
     expected, how = expected_headcount(batch, cfg)
     if expected is None:
         return Check(FLAG, f"{counts} No expected count: batch missing from records or manifest.")
     diff = res.combined_count - expected
-    if abs(diff) > tol:
+    if not count_agrees(res.combined_count, expected, expected, cfg):
         return Check(FLAG, f"{res.combined_count} people counted, expected {expected} ({how}), "
                            f"{abs(diff)} {'more' if diff > 0 else 'fewer'}. {counts}")
     return Check(PASS, f"{res.combined_count} people counted, expected {expected} ({how}). {counts}")
@@ -791,7 +805,9 @@ def write_report(results: list[PhotoResult], batches: dict[str, Batch], cfg: dic
                  ("Max distance from batch PIN (km)", cfg["checks"]["location"]["max_distance_km"]),
                  ("pHash max distance", cfg["checks"]["duplicates"]["phash_max_distance"]),
                  ("Feature-match min inliers", cfg["checks"]["duplicates"]["feature_min_inliers"]),
-                 ("Headcount tolerance", cfg["checks"]["headcount"]["tolerance"]),
+                 ("Headcount tolerance", f"±{cfg['checks']['headcount']['tolerance']} people"
+                  + (f" or ±{cfg['checks']['headcount']['tolerance_pct']}%, whichever is larger"
+                     if cfg["checks"]["headcount"].get("tolerance_pct") else "")),
                  ("Headcount models", "Faces: YuNet (MIT). Persons: YOLOX-L (Apache-2.0). Run locally with OpenCV / ONNX Runtime."),
                  ("Plus code max distance (m)", cfg["checks"]["plus_code"]["max_distance_m"]),
                  ("Allowed photo hours", f"{cfg['checks']['time']['earliest']}-{cfg['checks']['time']['latest']}")]:

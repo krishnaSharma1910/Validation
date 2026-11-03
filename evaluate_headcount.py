@@ -21,6 +21,7 @@ reports/annotated/<report name>/<setting>/.
 import argparse
 import copy
 import csv
+import re
 import statistics
 import sys
 import time
@@ -31,8 +32,10 @@ from pathlib import Path
 import openpyxl
 from openpyxl.styles import Font
 
-from check_photos import StampReader, _style, load_config, open_photo
+from check_photos import StampReader, _style, count_agrees, load_config, open_photo
 from headcount import HeadcountDetector
+
+RANGE_RE = re.compile(r"^\s*(\d+)\s*(?:[-–—to]+\s*(\d+))?\s*$")
 
 
 @dataclass
@@ -102,14 +105,21 @@ def read_reference_excel(path: Path, file_col: str, count_col: str, sheet: str |
 
 # ---------------------------------------------------------------- metrics
 
-def metrics(errors: list[int], tol: int) -> dict:
-    n = len(errors)
+def tolerance_label(cfg: dict) -> str:
+    hc = cfg["checks"]["headcount"]
+    return f"±{hc['tolerance']}" + (f" or ±{hc['tolerance_pct']}%" if hc.get("tolerance_pct") else "")
+
+
+def metrics(pairs: list[tuple[int, int]], cfg: dict) -> dict:
+    """pairs: (count, reference). Agreement uses the configured tolerance."""
+    n = len(pairs)
     if not n:
         return {}
+    errors = [c - ref for c, ref in pairs]
     return {
         "Photos": n,
         "Exact (%)": round(100 * sum(e == 0 for e in errors) / n, 1),
-        f"Within ±{tol} (%)": round(100 * sum(abs(e) <= tol for e in errors) / n, 1),
+        f"Within {tolerance_label(cfg)} (%)": round(100 * sum(count_agrees(c, r, r, cfg) for c, r in pairs) / n, 1),
         "Average difference (people)": round(sum(abs(e) for e in errors) / n, 2),
         "Bias (+ = more than reference)": round(sum(errors) / n, 2),
         "Largest difference (people)": max(errors, key=abs),
@@ -126,40 +136,130 @@ def setting_key(tiles: int) -> str:
 
 # ---------------------------------------------------------------- review CSV
 
-def write_review_csv(path: Path, rows: list[Row], keys: list[str], ref_name: str, tol: int) -> tuple[int, int]:
-    """One row per photo; keeps verified_count values already filled in by a reviewer."""
-    kept = {}
+def write_review_csv(path: Path, rows: list[Row], keys: list[str], ref_name: str, cfg: dict) -> tuple[int, int]:
+    """Create or update the review sheet, one row per photo.
+
+    An existing sheet is backed up first, then only the columns produced by this
+    run are updated: the first --tiles setting fills detected_count, face_count,
+    person_count, difference, status and annotated_image; other settings fill
+    their own suffixed columns. Every other column is left exactly as it was,
+    and verified_count is never written.
+    """
+    primary = keys[0]
+    old_rows, head = [], []
     if path.is_file():
+        backup = path.with_name(f"{path.stem}.backup_{datetime.now():%Y%m%d_%H%M%S}{path.suffix}")
+        backup.write_bytes(path.read_bytes())
         with open(path, newline="", encoding="utf-8-sig") as f:
-            kept = {r["photo"]: r.get("verified_count", "") for r in csv.DictReader(f)}
-    primary, others = keys[0], keys[1:]
-    head = ["photo", ref_name, "detected_count", "face_count", "person_count", "difference"]
-    for k in others:
-        head += [f"detected_count_{k}", f"face_count_{k}", f"person_count_{k}", f"difference_{k}"]
-    head += ["status", "annotated_image", "verified_count"]
-    agree = review = 0
+            reader = csv.DictReader(f)
+            head, old_rows = list(reader.fieldnames), list(reader)
+    if not head:
+        head = ["photo", ref_name, "detected_count", "face_count", "person_count", "difference",
+                "status", "annotated_image", "verified_count"]
+
+    updates, agree, review = {}, 0, 0
+    for r in rows:
+        if not r.results:
+            updates[r.photo_file] = {ref_name: r.ref_count, "status": f"ERROR: {r.error}"}
+            continue
+        u = {ref_name: r.ref_count}
+        for k in keys:
+            res, suffix = r.results[k], "" if k == primary else f"_{k}"
+            u.update({f"detected_count{suffix}": res.combined, f"face_count{suffix}": res.faces,
+                      f"person_count{suffix}": res.persons, f"difference{suffix}": res.combined - r.ref_count})
+        needs = not count_agrees(r.results[primary].combined, r.ref_count, r.ref_count, cfg)
+        review += needs
+        agree += not needs
+        u.update(status="NEEDS REVIEW" if needs else "ok", annotated_image=str(r.results[primary].annotated))
+        updates[r.photo_file] = u
+
+    for col in (c for u in updates.values() for c in u):  # new columns go before verified_count
+        if col not in head:
+            head.insert(head.index("verified_count") if "verified_count" in head else len(head), col)
+    by_photo = {row["photo"]: row for row in old_rows}
+    for photo, u in updates.items():
+        row = by_photo.setdefault(photo, {"photo": photo, "verified_count": ""})
+        row.update({k: v for k, v in u.items() if k != "verified_count"})
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(head)
-        for r in rows:
-            if not r.results:
-                w.writerow([r.photo_file, r.ref_count] + [""] * (len(head) - 4) + [f"ERROR: {r.error}", "",
-                                                                                   kept.get(r.photo_file, "")])
-                continue
-            line, diffs = [r.photo_file, r.ref_count], []
-            for k in keys:
-                res = r.results[k]
-                d = res.combined - r.ref_count
-                diffs.append(d)
-                line += [res.combined, res.faces, res.persons, d]
-            needs = abs(diffs[0]) > tol  # the "difference" column: first --tiles setting
-            review += needs
-            agree += not needs
-            line += ["NEEDS REVIEW" if needs else "ok", str(r.results[primary].annotated),
-                     kept.get(r.photo_file, "")]
-            w.writerow(line)
+        w = csv.DictWriter(f, head, restval="")
+        w.writeheader()
+        w.writerows(by_photo.values())
     return agree, review
+
+
+# ---------------------------------------------------------------- reviewer comparison
+
+def parse_verified(text: str) -> tuple[int, int] | None:
+    """'34' -> (34, 34); '33-35' -> (33, 35); blank or unreadable -> None."""
+    m = RANGE_RE.match(text or "")
+    if not m:
+        return None
+    lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+    return (min(lo, hi), max(lo, hi))
+
+
+def gap_to_range(count: int, lo: int, hi: int) -> int:
+    """Signed distance from the range: 0 inside it, negative below, positive above."""
+    return count - lo if count < lo else count - hi if count > hi else 0
+
+
+def compare_review(path: Path, cfg: dict) -> None:
+    """Three comparisons per photo: model vs reviewer, Excel vs reviewer, model vs Excel.
+
+    Writes <review>_comparison.csv next to the review sheet and prints counts only.
+    """
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    ref = "excel_count" if "excel_count" in rows[0] else "true_count"
+    out_rows, skipped = [], []
+    for r in rows:
+        v = parse_verified(r.get("verified_count", ""))
+        try:
+            model, excel = int(r["detected_count"]), int(r[ref])
+        except (KeyError, ValueError):
+            skipped.append(f"{r['photo']}: no detected or reference count")
+            continue
+        if v is None:
+            skipped.append(f"{r['photo']}: verified_count blank or not a number/range "
+                           f"('{r.get('verified_count', '')}')")
+            continue
+        lo, hi = v
+        out_rows.append({
+            "photo": r["photo"], "verified_count": r["verified_count"], "verified_min": lo, "verified_max": hi,
+            ref: excel, "model_count": model,
+            "model_vs_verified": gap_to_range(model, lo, hi), "model_agrees": count_agrees(model, lo, hi, cfg),
+            "excel_vs_verified": gap_to_range(excel, lo, hi), "excel_agrees": count_agrees(excel, lo, hi, cfg),
+            "model_vs_excel": model - excel, "model_excel_agree": count_agrees(model, excel, excel, cfg),
+        })
+
+    out = path.with_name(f"{path.stem}_comparison.csv")
+    with open(out, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, list(out_rows[0]) if out_rows else ["photo"])
+        w.writeheader()
+        w.writerows(out_rows)
+
+    tol = tolerance_label(cfg)
+    yn = {True: "yes", False: "NO"}
+    print(f"Tolerance {tol} people (a count agrees if it is within this of the verified range)\n")
+    print(f"{'photo':<20} {'verified':>9} {ref[:5]:>6} {'model':>6} | {'model-ver':>9} {'excel-ver':>9} "
+          f"{'model-excel':>11} | agree: model/ver excel/ver model/excel")
+    for o in out_rows:
+        print(f"{o['photo']:<20} {o['verified_count']:>9} {o[ref]:>6} {o['model_count']:>6} | "
+              f"{o['model_vs_verified']:>+9d} {o['excel_vs_verified']:>+9d} {o['model_vs_excel']:>+11d} | "
+              f"{yn[o['model_agrees']]:>8} {yn[o['excel_agrees']]:>10} {yn[o['model_excel_agree']]:>11}")
+    n = len(out_rows)
+    for label, gap_key, agree_key in (("a) Model vs your verified count", "model_vs_verified", "model_agrees"),
+                                      ("b) Excel vs your verified count", "excel_vs_verified", "excel_agrees"),
+                                      ("c) Model vs Excel (live check)", "model_vs_excel", "model_excel_agree")):
+        gaps = [o[gap_key] for o in out_rows]
+        if n:
+            print(f"\n{label}: {sum(o[agree_key] for o in out_rows)} of {n} agree within {tol}; "
+                  f"average gap {sum(abs(g) for g in gaps) / n:.1f}, bias {sum(gaps) / n:+.1f}, "
+                  f"largest {max(gaps, key=abs):+d}")
+    for s in skipped:
+        print("Skipped " + s)
+    print(f"\nComparison written to {out}")
 
 
 # ---------------------------------------------------------------- main
@@ -175,6 +275,8 @@ def main():
     ap.add_argument("--photos-dir", type=Path, help="Override paths.photos_dir from config")
     ap.add_argument("--tiles", type=int, nargs="+", help="Person-detector tile settings to compare (default: config)")
     ap.add_argument("--review-csv", type=Path, help="Write a review sheet (keeps existing verified_count values)")
+    ap.add_argument("--compare-review", type=Path,
+                    help="Only compare model, Excel and reviewer counts in an existing review sheet (no detection)")
     ap.add_argument("--worst", type=int, default=10, help="How many largest differences to list")
     ap.add_argument("--out", type=Path, help="Report file (a bare name is saved in reports/)")
     args = ap.parse_args()
@@ -182,7 +284,9 @@ def main():
     cfg = load_config(args.config)
     if args.photos_dir:
         cfg["paths"]["photos_dir"] = args.photos_dir.resolve()
-    tol = cfg["checks"]["headcount"]["tolerance"]
+    if args.compare_review:
+        compare_review(args.compare_review, cfg)
+        return
     tiles_list = args.tiles or [cfg["checks"]["headcount"]["tiles"]]
     keys = [setting_key(t) for t in tiles_list]
     reports_dir = cfg["paths"]["reports_dir"]
@@ -242,7 +346,7 @@ def main():
     # ---------------------------------------------------------------- summaries
     summaries = {}
     for t, k in zip(tiles_list, keys):
-        per_method = {name: metrics([getattr(r.results[k], attr) - r.ref_count for r in done], tol)
+        per_method = {name: metrics([(getattr(r.results[k], attr), r.ref_count) for r in done], cfg)
                       for name, attr in (("Combined (used by checker)", "combined"),
                                          ("Face detector only", "faces"), ("Person detector only", "persons"))}
         times = [r.results[k].seconds for r in done]
@@ -314,8 +418,9 @@ def main():
             print(f"  {name}: {value}")
     print(f"\nModel loading: {load_seconds:.1f}s")
     if args.review_csv:
-        agree, review = write_review_csv(args.review_csv, rows, keys, ref_name, tol)
-        print(f"Review sheet: {args.review_csv}  ({agree} within ±{tol} at {keys[0]}, {review} NEEDS REVIEW)")
+        agree, review = write_review_csv(args.review_csv, rows, keys, ref_name, cfg)
+        print(f"Review sheet updated: {args.review_csv}  ({agree} within {tolerance_label(cfg)} at {keys[0]}, "
+              f"{review} NEEDS REVIEW; verified_count untouched, backup saved next to it)")
     print(f"Report written to {out}")
 
 

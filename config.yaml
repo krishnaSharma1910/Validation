@@ -86,7 +86,11 @@ checks:
     candidates: 5              # candidates per photo that get the detailed matcher
     rebuild_every: 200         # during a run, refresh the fast lookup after this many new photos
   headcount:
-    tolerance: 1         # allowed difference: counted vs expected, and face count vs person count
+    # Allowed difference in people: counted vs expected, and face count vs person
+    # count. With tolerance_pct set (e.g. 10), the allowed difference is the larger
+    # of `tolerance` and that percentage of the reference count. Off by default.
+    tolerance: 3
+    tolerance_pct: null
     # Where the expected learner count comes from: "learner_rows" (rows per batch
     # in the records sheet) or "column" (the Number of Beneficiaries column).
     expected_from: learner_rows
@@ -106,9 +110,11 @@ checks:
     person_nms_iou: 0.45
     tiles: 2                    # 2 = full image + 2x2 overlapping tiles (finds small back-row people)
     tile_overlap: 0.25
-    # Greyed out before detection so the stamp and map thumbnail are never counted.
-    # Normally placed around the stamp text that OCR finds; these fixed fractions
-    # are only used when no stamp text is found.
+    # Stamp area: detections whose box lies more than this share inside the stamp
+    # (or map thumbnail) are ignored; people partly behind the stamp still count.
+    exclude_overlap: 0.6
+    # The stamp area is normally placed around the stamp text that OCR finds;
+    # these fixed fractions are only used when no stamp text is found.
     exclude_regions:
       - {left: 0.30, top: 0.69, right: 0.89, bottom: 0.98}   # stamp box + "GPS Map Camera" label
       - {left: 0.11, top: 0.74, right: 0.30, bottom: 0.98}   # map thumbnail

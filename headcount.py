@@ -5,8 +5,9 @@
            Run on the full image plus overlapping tiles so small, seated people
            in back rows are found.
 
-The stamp and map thumbnail are greyed out before detection so they can never
-be counted. Model files live in models/ (see download_models.py).
+Detection runs on the whole photo; boxes lying mostly inside the stamp or map
+thumbnail are then ignored, so people partly behind the stamp still count.
+Model files live in models/ (see download_models.py).
 """
 
 import math
@@ -34,6 +35,7 @@ class HeadcountResult:
     faces: list = field(default_factory=list)    # [(x, y, w, h, score)]
     bodies: list = field(default_factory=list)   # [(x, y, w, h, score)]
     people: list[Person] = field(default_factory=list)
+    ignored: list = field(default_factory=list)  # detections dropped as mostly inside the stamp area
 
     @property
     def face_count(self) -> int:
@@ -79,8 +81,9 @@ class HeadcountDetector:
     # ------------------------------------------------------------ stamp area
 
     def exclude_rects(self, size: tuple[int, int], stamp_text_box: Rect | None) -> list[Rect]:
-        """Areas to grey out: the stamp box and the map thumbnail to its left.
+        """The stamp box and the map thumbnail to its left.
 
+        Detections lying mostly inside these areas are ignored (see count()).
         When OCR located the stamp text we build the areas around it, so they
         follow the stamp in cropped or differently framed photos. Otherwise the
         fixed fractions from config are used.
@@ -191,13 +194,31 @@ class HeadcountDetector:
         people.sort(key=lambda p: (p.box[1] // 80, p.box[0]))  # number roughly row by row
         return people
 
+    @staticmethod
+    def _inside_fraction(box: tuple, rects: list[Rect]) -> float:
+        """Largest share of a detection box (x, y, w, h) lying inside any of the rects."""
+        x, y, w, h = box[:4]
+        area = max(1, w * h)
+        best = 0.0
+        for x0, y0, x1, y1 in rects:
+            iw = max(0, min(x + w, x1) - max(x, x0))
+            ih = max(0, min(y + h, y1) - max(y, y0))
+            best = max(best, iw * ih / area)
+        return best
+
     def count(self, img: Image.Image, exclude: list[Rect]) -> HeadcountResult:
+        """Detect on the whole photo, then ignore detections mostly inside the stamp area.
+
+        People sitting partly behind the stamp keep their box as long as most of
+        it is outside; only boxes more than `exclude_overlap` inside are dropped.
+        """
         bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
-        for x0, y0, x1, y1 in exclude:
-            bgr[y0:y1, x0:x1] = 114
-        faces = self.detect_faces(bgr)
-        bodies = self.detect_bodies(bgr)
-        return HeadcountResult(faces, bodies, self.combine(faces, bodies))
+        limit = self.cfg["exclude_overlap"]
+        faces, bodies, ignored = [], [], []
+        for found, keep in ((self.detect_faces(bgr), faces), (self.detect_bodies(bgr), bodies)):
+            for d in found:
+                (ignored if self._inside_fraction(d, exclude) > limit else keep).append(d)
+        return HeadcountResult(faces, bodies, self.combine(faces, bodies), ignored)
 
     # ------------------------------------------------------------ annotation
 
@@ -207,12 +228,12 @@ class HeadcountDetector:
         scale = max(w, h) / 1600
         thick = max(2, int(2 * scale))
 
-        for x0, y0, x1, y1 in exclude:
-            overlay = vis.copy()
-            cv2.rectangle(overlay, (x0, y0), (x1, y1), (128, 128, 128), -1)
-            vis = cv2.addWeighted(overlay, 0.35, vis, 0.65, 0)
-            cv2.putText(vis, "excluded", (x0 + 6, y0 + int(24 * scale)), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7 * scale, (255, 255, 255), thick)
+        for x0, y0, x1, y1 in exclude:  # outline only, so people behind the stamp stay visible
+            cv2.rectangle(vis, (x0, y0), (x1, y1), (160, 160, 160), thick)
+            cv2.putText(vis, f"stamp area: boxes >{int(100 * self.cfg['exclude_overlap'])}% inside ignored",
+                        (x0 + 6, y0 - int(8 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, (160, 160, 160), thick)
+        for d in res.ignored:  # thin grey: detections dropped as mostly inside the stamp area
+            cv2.rectangle(vis, (d[0], d[1]), (d[0] + d[2], d[1] + d[3]), (160, 160, 160), 1)
 
         for f in res.faces:  # thin cyan: every face the face detector saw
             cv2.rectangle(vis, (f[0], f[1]), (f[0] + f[2], f[1] + f[3]), (255, 255, 0), 1)
@@ -231,7 +252,8 @@ class HeadcountDetector:
         bar_h = int(70 * scale)
         bar = np.full((bar_h, w, 3), 32, np.uint8)
         cv2.putText(bar, header, (10, int(28 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.75 * scale, (255, 255, 255), thick)
-        cv2.putText(bar, "green = person+face   orange = person only   magenta = face only   cyan = face",
+        cv2.putText(bar, "green = person+face   orange = person only   magenta = face only   cyan = face   "
+                         "grey = ignored (in stamp area)",
                     (10, int(58 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, (200, 200, 200), 1)
         vis = np.vstack([bar, vis])
 

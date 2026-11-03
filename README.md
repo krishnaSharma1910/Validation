@@ -189,8 +189,10 @@ Colours: green = PASS, yellow = FLAG (needs a human look), red = FAIL.
 
 ### Headcount: how it works
 
-1. The stamp and map thumbnail are greyed out, so they're never counted. The grey area is
-   placed around the stamp text OCR finds, so it follows the stamp in cropped photos.
+1. Detection runs on the whole photo. Afterwards, any box lying **more than 60%**
+   (`exclude_overlap`) inside the stamp area or map thumbnail is ignored. People sitting partly
+   behind the stamp are still counted. The stamp area is placed around the stamp text OCR
+   finds, so it follows the stamp in cropped photos. Ignored boxes are drawn in thin grey.
 2. **Face detector** counts faces (best for seated groups facing the camera).
 3. **Person detector** counts bodies (catches people turned away or partly hidden). It runs on
    the whole photo and on four overlapping tiles, so small back-row people are found.
@@ -229,7 +231,9 @@ All thresholds live here, not in code. The most useful ones:
 | `checks.plus_code.max_distance_m` | Plus code vs lat/long limit. Genuine stamps were 25–34 m apart; an edited latitude was 11 km |
 | `checks.time.earliest` / `latest` | Allowed photo hours |
 | `checks.duplicates.*` | Duplicate sensitivity (see comments in file) |
-| `checks.headcount.tolerance` | ±people allowed, both vs expected and between the two methods |
+| `checks.headcount.tolerance` | ±people allowed (default 3), both vs expected and between the two methods |
+| `checks.headcount.tolerance_pct` | Optional, off by default. E.g. `10` allows ±10% of the reference count when that's more than `tolerance` |
+| `checks.headcount.exclude_overlap` | Ignore detections lying more than this share (0.6) inside the stamp area |
 | `checks.headcount.expected_from` | `learner_rows` (default) or `column` (*Number of Beneficiaries*, which currently holds fractions like 9.33) |
 | `checks.headcount.add_trainers` | Add the batch's trainers to the expected count |
 | `checks.headcount.face_min_size_frac` | Ignores tiny "faces" such as cartoon faces on posters |
@@ -300,7 +304,24 @@ This writes `work\headcount_review.csv`:
 - `NEEDS REVIEW` where the first setting differs by more than ±1;
 - an empty `verified_count` column for a reviewer to fill in from the numbered boxes.
 
-Re-running keeps any `verified_count` values already filled in.
+Re-running **updates only the detection columns**. Everything else, including `verified_count`,
+is left exactly as it was, and a timestamped backup of the sheet is saved next to it first.
+
+Once reviewers have filled in `verified_count` (a number, or a range such as `33-35`), compare
+all three counts without re-running detection:
+
+```powershell
+python evaluate_headcount.py --compare-review work\headcount_review.csv
+```
+
+For each photo, and in total, this reports:
+
+- **a) Model vs verified count:** how accurate the model is.
+- **b) Excel (field counter) vs verified count:** how accurate the human counter is.
+- **c) Model vs Excel:** what the live check would report.
+
+A count *agrees* if it's within the tolerance of the verified range. The results are written to
+`work\headcount_review_comparison.csv`.
 
 ## Speed
 
