@@ -1,0 +1,84 @@
+# Configuration for check_photos.py
+# All paths are relative to this file's folder.
+
+paths:
+  photos_dir: samples
+  records_file: samples/DA_Format_FY26-27.xlsx
+  reports_dir: reports       # Excel reports; annotated images go to reports/annotated/<report name>/
+  models_dir: models         # headcount models (python download_models.py)
+  # India Post PIN code directory with latitude/longitude (CSV from data.gov.in).
+  # Download once; see README. Read locally, never looked up online.
+  pin_directory: data/pincode_directory.csv
+
+records:
+  sheet: Digital Awareness
+  header_row: 1          # row holding the column names
+  skip_rows: [2]         # row 2 lists allowed values, not data
+  columns:               # names as they appear in the header row (spaces trimmed)
+    batch: Batch Number
+    date: Date of Training
+    pin: PIN Code
+    panchayat: Panchayat
+    beneficiaries: Number of Beneficiaries
+    trainer: Name of the  Trainer   # note: two spaces in the sheet's header
+
+photos:
+  extensions: [.jpg, .jpeg, .png, .webp]
+
+ocr:
+  # Stamp is printed bottom-right. Crop box as fractions of width/height.
+  stamp_crop: {left: 0.28, top: 0.70, right: 1.0, bottom: 1.0}
+  # If key fields are missing from the crop, retry OCR on the whole image.
+  fallback_full_image: true
+  min_confidence: 0.5    # ignore OCR lines below this score
+
+checks:
+  date:
+    tolerance_days: 0    # 0 = stamp date must equal Date of Training exactly
+  location:
+    # Distance check: stamp lat/long vs the nearest post office of the batch PIN.
+    max_distance_km: 10
+    pin_outlier_km: 30      # offices this far from the rest of their PIN are treated as data errors
+    pin_spread_flag_km: 25  # if a PIN's offices are spread wider than this, its location is unreliable: FLAG
+  weekday:
+    mismatch_status: FLAG          # weekday printed on stamp differs from the date's real weekday
+  plus_code:
+    # Short plus codes need a nearby reference point to decode. We use the stamp
+    # PIN's location (else the batch PIN's, else the printed lat/long), then
+    # compare the decoded point with the printed lat/long.
+    max_distance_m: 250            # decoded plus code vs printed lat/long
+    missing_status: FLAG           # stamp has no readable plus code
+  time:
+    earliest: "07:00"              # photos outside these hours are flagged
+    latest: "20:00"
+  duplicates:
+    exact_status: FAIL   # same file bytes submitted more than once
+    near_status: FLAG    # visually the same photo (resized / recompressed / cropped)
+    phash_max_distance: 10   # 0-64; catches resized / recompressed copies. Different photos scored ~30.
+    # Cropped copies are caught by feature matching (ORB). The stamp band at the
+    # bottom is ignored because every GPS Map Camera photo shares it.
+    feature_mask_bottom: 0.30
+    feature_min_inliers: 50  # matched points needed; cropped copies scored 700+, different photos <10
+  headcount:
+    tolerance: 1         # allowed difference: counted vs expected, and face count vs person count
+    # Where the expected learner count comes from: "learner_rows" (rows per batch
+    # in the records sheet) or "column" (the Number of Beneficiaries column).
+    expected_from: learner_rows
+    add_trainers: true   # expected = learners + distinct trainers named for the batch
+    # Confidence: High when both methods agree within tolerance; Medium when they
+    # differ by no more than this fraction of the count; otherwise Low.
+    medium_confidence_frac: 0.15
+    face_model: face_detection_yunet_2023mar.onnx   # YuNet, MIT
+    person_model: yolox_l.onnx                      # YOLOX-L, Apache-2.0
+    face_min_score: 0.6
+    face_min_size_frac: 0.018   # ignore faces smaller than this share of the photo's long side (posters, prints)
+    person_min_score: 0.35
+    person_nms_iou: 0.45
+    tiles: 2                    # 2 = full image + 2x2 overlapping tiles (finds small back-row people)
+    tile_overlap: 0.25
+    # Greyed out before detection so the stamp and map thumbnail are never counted.
+    # Normally placed around the stamp text that OCR finds; these fixed fractions
+    # are only used when no stamp text is found.
+    exclude_regions:
+      - {left: 0.30, top: 0.69, right: 0.89, bottom: 0.98}   # stamp box + "GPS Map Camera" label
+      - {left: 0.11, top: 0.74, right: 0.30, bottom: 0.98}   # map thumbnail

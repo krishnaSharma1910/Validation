@@ -1,0 +1,240 @@
+"""Headcount for training photos: two independent detectors, combined.
+
+- Faces:   YuNet (MIT licence), via OpenCV's built-in FaceDetectorYN.
+- Persons: YOLOX-L (Apache-2.0), COCO "person" class, via ONNX Runtime.
+           Run on the full image plus overlapping tiles so small, seated people
+           in back rows are found.
+
+The stamp and map thumbnail are greyed out before detection so they can never
+be counted. Model files live in models/ (see download_models.py).
+"""
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from PIL import Image
+
+YOLOX_SIZE = 640
+COCO_PERSON = 0
+
+
+@dataclass
+class Person:
+    box: tuple[int, int, int, int]  # x, y, w, h
+    source: str                     # "person+face", "person", "face only"
+    score: float
+
+
+@dataclass
+class HeadcountResult:
+    faces: list = field(default_factory=list)    # [(x, y, w, h, score)]
+    bodies: list = field(default_factory=list)   # [(x, y, w, h, score)]
+    people: list[Person] = field(default_factory=list)
+
+    @property
+    def face_count(self) -> int:
+        return len(self.faces)
+
+    @property
+    def body_count(self) -> int:
+        return len(self.bodies)
+
+    @property
+    def combined_count(self) -> int:
+        return len(self.people)
+
+    @property
+    def mean_score(self) -> float | None:
+        scores = [f[4] for f in self.faces] + [b[4] for b in self.bodies]
+        return round(float(np.mean(scores)), 2) if scores else None
+
+
+Rect = tuple[int, int, int, int]  # x0, y0, x1, y1
+
+
+class HeadcountDetector:
+    def __init__(self, cfg: dict, models_dir: Path):
+        self.cfg = cfg["checks"]["headcount"]
+        face_model = models_dir / self.cfg["face_model"]
+        person_model = models_dir / self.cfg["person_model"]
+        missing = [p.name for p in (face_model, person_model) if not p.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Missing model file(s) in {models_dir}: {missing}. Run: python download_models.py")
+        self.face_net = cv2.FaceDetectorYN.create(str(face_model), "", (320, 320),
+                                                  self.cfg["face_min_score"], 0.3, 5000)
+        self.person_net = ort.InferenceSession(str(person_model), providers=["CPUExecutionProvider"])
+        self.input_name = self.person_net.get_inputs()[0].name
+        grids, strides = [], []
+        for s in (8, 16, 32):
+            n = YOLOX_SIZE // s
+            yv, xv = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+            grids.append(np.stack((xv, yv), 2).reshape(-1, 2))
+            strides.append(np.full((n * n, 1), s))
+        self.grid, self.stride = np.concatenate(grids), np.concatenate(strides)
+
+    # ------------------------------------------------------------ stamp area
+
+    def exclude_rects(self, size: tuple[int, int], stamp_text_box: Rect | None) -> list[Rect]:
+        """Areas to grey out: the stamp box and the map thumbnail to its left.
+
+        When OCR located the stamp text we build the areas around it, so they
+        follow the stamp in cropped or differently framed photos. Otherwise the
+        fixed fractions from config are used.
+        """
+        w, h = size
+        if stamp_text_box is None:
+            return [(int(r["left"] * w), int(r["top"] * h), int(r["right"] * w), int(r["bottom"] * h))
+                    for r in self.cfg["exclude_regions"]]
+        x0, y0, x1, y1 = stamp_text_box
+        pad = int(0.02 * max(w, h))
+        box = (max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad))
+        # The map thumbnail is roughly square, as tall as the stamp box, just left of it.
+        side = box[3] - box[1]
+        thumb = (max(0, box[0] - int(side * 1.1)), box[1], box[0], box[3])
+        return [box, thumb]
+
+    # ------------------------------------------------------------ detectors
+
+    def detect_faces(self, bgr: np.ndarray) -> list:
+        h, w = bgr.shape[:2]
+        self.face_net.setInputSize((w, h))
+        _, faces = self.face_net.detect(bgr)
+        if faces is None:
+            return []
+        min_side = self.cfg["face_min_size_frac"] * max(w, h)
+        return [(int(f[0]), int(f[1]), int(f[2]), int(f[3]), float(f[14]))
+                for f in faces if min(f[2], f[3]) >= min_side]
+
+    def _yolox(self, bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        h, w = bgr.shape[:2]
+        r = min(YOLOX_SIZE / h, YOLOX_SIZE / w)
+        padded = np.full((YOLOX_SIZE, YOLOX_SIZE, 3), 114, np.uint8)
+        padded[:int(h * r), :int(w * r)] = cv2.resize(bgr, (int(w * r), int(h * r)))
+        out = self.person_net.run(None, {self.input_name: padded.transpose(2, 0, 1)[None].astype(np.float32)})[0][0]
+        xy = (out[:, :2] + self.grid) * self.stride / r
+        wh = np.exp(out[:, 2:4]) * self.stride / r
+        scores = out[:, 4] * out[:, 5 + COCO_PERSON]
+        return np.c_[xy - wh / 2, wh], scores
+
+    def detect_bodies(self, bgr: np.ndarray) -> list:
+        h, w = bgr.shape[:2]
+        th = self.cfg["person_min_score"]
+        boxes, scores = self._yolox(bgr)
+        all_boxes, all_scores = [boxes], [scores]
+
+        n, ov = self.cfg["tiles"], self.cfg["tile_overlap"]
+        if n > 1:
+            tw, tht = int(w / (n - (n - 1) * ov)), int(h / (n - (n - 1) * ov))
+            edge = 4
+            for i in range(n):
+                for j in range(n):
+                    x0, y0 = min(int(j * tw * (1 - ov)), w - tw), min(int(i * tht * (1 - ov)), h - tht)
+                    x1, y1 = x0 + tw, y0 + tht
+                    b, s = self._yolox(bgr[y0:y1, x0:x1])
+                    b[:, 0] += x0
+                    b[:, 1] += y0
+                    # People cut by an inner tile edge are half-people; the full
+                    # image or a neighbouring tile sees them whole.
+                    cut = np.zeros(len(b), bool)
+                    if x0 > 0:
+                        cut |= b[:, 0] <= x0 + edge
+                    if y0 > 0:
+                        cut |= b[:, 1] <= y0 + edge
+                    if x1 < w:
+                        cut |= b[:, 0] + b[:, 2] >= x1 - edge
+                    if y1 < h:
+                        cut |= b[:, 1] + b[:, 3] >= y1 - edge
+                    all_boxes.append(b[~cut])
+                    all_scores.append(s[~cut])
+
+        boxes, scores = np.concatenate(all_boxes), np.concatenate(all_scores)
+        keep = scores >= th
+        boxes, scores = boxes[keep], scores[keep]
+        idx = cv2.dnn.NMSBoxes(boxes.tolist(), scores.tolist(), th, self.cfg["person_nms_iou"])
+        idx = np.array(idx).flatten() if len(idx) else []
+        return [(int(boxes[i][0]), int(boxes[i][1]), int(boxes[i][2]), int(boxes[i][3]), float(scores[i])) for i in idx]
+
+    # ------------------------------------------------------------ combine
+
+    @staticmethod
+    def combine(faces: list, bodies: list) -> list[Person]:
+        """Pair each face with at most one person box; faces left over are extra people.
+
+        Every (face, box) pair gets a cost: how far the face is from where a head
+        should be, i.e. top-centre of the box. The cheapest pairs are matched
+        first, across the whole photo, so crowded overlapping boxes don't steal
+        each other's faces.
+        """
+        people = [Person(b[:4], "person", b[4]) for b in bodies]
+        pairs = []
+        for fi, f in enumerate(faces):
+            cx, cy = f[0] + f[2] / 2, f[1] + f[3] / 2
+            for bi, b in enumerate(bodies):
+                m = 0.25 * f[3]
+                if not (b[0] - m <= cx <= b[0] + b[2] + m and b[1] - m <= cy <= b[1] + b[3] + m):
+                    continue
+                head_x, head_y = b[0] + b[2] / 2, b[1] + 0.6 * f[3]
+                cost = math.hypot(cx - head_x, cy - head_y) / max(b[2], f[2])
+                pairs.append((cost, fi, bi))
+        face_done, body_done = set(), set()
+        for cost, fi, bi in sorted(pairs):
+            if fi in face_done or bi in body_done or cost > 0.75:
+                continue
+            face_done.add(fi)
+            body_done.add(bi)
+            people[bi].source = "person+face"
+        people += [Person(f[:4], "face only", f[4]) for fi, f in enumerate(faces) if fi not in face_done]
+        people.sort(key=lambda p: (p.box[1] // 80, p.box[0]))  # number roughly row by row
+        return people
+
+    def count(self, img: Image.Image, exclude: list[Rect]) -> HeadcountResult:
+        bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+        for x0, y0, x1, y1 in exclude:
+            bgr[y0:y1, x0:x1] = 114
+        faces = self.detect_faces(bgr)
+        bodies = self.detect_bodies(bgr)
+        return HeadcountResult(faces, bodies, self.combine(faces, bodies))
+
+    # ------------------------------------------------------------ annotation
+
+    def annotate(self, img: Image.Image, res: HeadcountResult, exclude: list[Rect], header: str, out: Path) -> None:
+        vis = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+        h, w = vis.shape[:2]
+        scale = max(w, h) / 1600
+        thick = max(2, int(2 * scale))
+
+        for x0, y0, x1, y1 in exclude:
+            overlay = vis.copy()
+            cv2.rectangle(overlay, (x0, y0), (x1, y1), (128, 128, 128), -1)
+            vis = cv2.addWeighted(overlay, 0.35, vis, 0.65, 0)
+            cv2.putText(vis, "excluded", (x0 + 6, y0 + int(24 * scale)), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7 * scale, (255, 255, 255), thick)
+
+        for f in res.faces:  # thin cyan: every face the face detector saw
+            cv2.rectangle(vis, (f[0], f[1]), (f[0] + f[2], f[1] + f[3]), (255, 255, 0), 1)
+
+        colours = {"person+face": (0, 200, 0), "person": (0, 200, 255), "face only": (255, 0, 255)}
+        for n, p in enumerate(res.people, start=1):
+            x, y, bw, bh = p.box
+            c = colours[p.source]
+            cv2.rectangle(vis, (x, y), (x + bw, y + bh), c, thick)
+            label = str(n)
+            fs = 0.7 * scale
+            (tw, tht), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, fs, thick)
+            cv2.rectangle(vis, (x, y), (x + tw + 6, y + tht + 8), c, -1)
+            cv2.putText(vis, label, (x + 3, y + tht + 4), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 0, 0), thick)
+
+        bar_h = int(70 * scale)
+        bar = np.full((bar_h, w, 3), 32, np.uint8)
+        cv2.putText(bar, header, (10, int(28 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.75 * scale, (255, 255, 255), thick)
+        cv2.putText(bar, "green = person+face   orange = person only   magenta = face only   cyan = face",
+                    (10, int(58 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, (200, 200, 200), 1)
+        vis = np.vstack([bar, vis])
+
+        out.parent.mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        buf.tofile(str(out))  # tofile handles non-ASCII Windows paths

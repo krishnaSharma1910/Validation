@@ -1,0 +1,40 @@
+# DATA-HANDLING RULE: photos, learner records and reports contain real people's
+# data (faces, names, phone numbers, locations). They must never be committed.
+# Only code, config and documentation belong in this repository.
+
+# Environment and downloaded models
+.venv/
+models/
+__pycache__/
+*.pyc
+
+# Real data and outputs
+real data/
+samples/
+reports/
+data/
+tests/data/
+cache/
+work/
+index/
+
+# Any image, PDF or spreadsheet, wherever it is
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.heif
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.pdf
+*.xlsx
+*.xlsm
+*.xls
+*.ods
+
+# Local working manifests (map real photos to batches)
+manifest.csv
+manifest_template.csv
