@@ -2,6 +2,9 @@
 # All paths are relative to this file's folder.
 
 paths:
+  # Folder the photos are read from. Can point at a OneDrive-synced SharePoint
+  # folder, e.g. "C:/Users/<you>/Nasscom Foundation/Evidence - Photos". The tool
+  # never downloads from links. Override per run with --photos-dir.
   photos_dir: samples
   records_file: samples/DA_Format_FY26-27.xlsx
   reports_dir: reports       # Excel reports; annotated images go to reports/annotated/<report name>/
@@ -9,6 +12,8 @@ paths:
   # India Post PIN code directory with latitude/longitude (CSV from data.gov.in).
   # Download once; see README. Read locally, never looked up online.
   pin_directory: data/pincode_directory.csv
+  # Duplicate index: fingerprints of every photo ever checked (never the photos).
+  index_file: index/photo_index.sqlite
 
 records:
   sheet: Digital Awareness
@@ -51,14 +56,35 @@ checks:
   time:
     earliest: "07:00"              # photos outside these hours are flagged
     latest: "20:00"
+  exif:
+    # Cross-check of the photo's EXIF (written by the phone) against the printed
+    # stamp. FLAG only. No EXIF at all (e.g. forwarded via WhatsApp) = NOT_RUN.
+    max_time_diff_minutes: 2       # EXIF capture time vs stamp date/time
+    max_gps_distance_m: 100        # EXIF GPS vs stamp lat/long
+    check_timezone: true           # EXIF time-zone offset vs stamp "GMT +05:30"
+    app_marker: "GPS Map Camera"   # text the app writes into EXIF
+    require_app_marker: true       # FLAG if EXIF exists but doesn't mention the app
+    editor_keywords: [photoshop, lightroom, snapseed, picsart, gimp, canva, pixlr, polarr,
+                      facetune, remini, "photo editor", "photo lab", fotor, vsco, meitu, airbrush]
   duplicates:
     exact_status: FAIL   # same file bytes submitted more than once
     near_status: FLAG    # visually the same photo (resized / recompressed / cropped)
-    phash_max_distance: 10   # 0-64; catches resized / recompressed copies. Different photos scored ~30.
+    # 0-64; catches resized / recompressed copies. True copies scored 0-4; different
+    # real photos ~24-32; one pair of unrelated synthetic test images scored 10.
+    phash_max_distance: 6
     # Cropped copies are caught by feature matching (ORB). The stamp band at the
     # bottom is ignored because every GPS Map Camera photo shares it.
     feature_mask_bottom: 0.30
-    feature_min_inliers: 50  # matched points needed; cropped copies scored 700+, different photos <10
+    # Matched points needed to call a cropped/edited copy. True crops scored 420+;
+    # unrelated images up to 52 (synthetic benchmark), <10 (real photos).
+    feature_min_inliers: 100
+    # Persistent index (paths.index_file): each new photo is compared only with
+    # its likeliest candidates instead of every other photo.
+    features_per_photo: 1000   # ORB points stored per photo (~40 KB each in the index)
+    retrieval_features: 300    # strongest points used to find candidates
+    min_votes: 8               # feature "votes" a stored photo needs to become a candidate
+    candidates: 5              # candidates per photo that get the detailed matcher
+    rebuild_every: 200         # during a run, refresh the fast lookup after this many new photos
   headcount:
     tolerance: 1         # allowed difference: counted vs expected, and face count vs person count
     # Where the expected learner count comes from: "learner_rows" (rows per batch
@@ -71,7 +97,11 @@ checks:
     face_model: face_detection_yunet_2023mar.onnx   # YuNet, MIT
     person_model: yolox_l.onnx                      # YOLOX-L, Apache-2.0
     face_min_score: 0.6
-    face_min_size_frac: 0.018   # ignore faces smaller than this share of the photo's long side (posters, prints)
+    # Ignore faces smaller than this share of the photo's long side (cartoon faces on
+    # posters). 0.018 also dropped real back-row faces in deep classrooms (12 MP pilot
+    # photos); 0.010 keeps them and still excludes the poster faces in the samples
+    # (0.006 lets those back in).
+    face_min_size_frac: 0.010
     person_min_score: 0.35
     person_nms_iou: 0.45
     tiles: 2                    # 2 = full image + 2x2 overlapping tiles (finds small back-row people)

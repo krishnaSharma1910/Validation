@@ -14,11 +14,18 @@ reason for each check:
 | Weekday   | Weekday printed on the stamp vs the real weekday of the printed date          |
 | Plus code | Plus code printed on the stamp (e.g. `V3C5+7R3`) decoded and compared with the printed lat/long |
 | Time      | Stamp time is within allowed training hours (default 07:00–20:00)             |
-| Duplicate | Every photo vs every other photo: identical files, resized/recompressed copies, cropped copies |
+| EXIF      | Phone's EXIF (capture time, GPS, time zone, camera/software) vs the printed stamp. FLAG only; NOT_RUN when the photo has no EXIF (e.g. sent via WhatsApp) |
+| Duplicate | Each photo vs a persistent index of every photo checked before (this run and earlier runs): identical files, resized/recompressed copies, cropped copies |
 | Headcount | People counted in the photo vs learners + trainers in the records             |
 
-Weekday, plus code and time are **tamper checks**. Someone who edits the date or
-location text on a stamp rarely keeps all of these consistent.
+Weekday, plus code, time and EXIF are **tamper checks**. Someone who edits the date
+or location text on a stamp rarely keeps all of these consistent.
+
+Every stamp-based reason says which of two situations applies:
+
+- **No stamp found:** no GPS Map Camera stamp on the photo at all.
+- **Stamp unreadable:** a stamp is there, but a field couldn't be read. The report's
+  *Stamp status* column shows `read`, `unreadable` or `not found`.
 
 Everything runs on your computer and no photos or data are sent anywhere:
 
@@ -39,7 +46,11 @@ faces (many of them children), names, phone numbers and locations.
   fingerprints), `models/`, `.venv/`, and every image, PDF and spreadsheet file anywhere. The
   repository holds only code, config and documentation.
 - **Never send them to a cloud service** (OCR, AI, or file sharing) as part of a check. Every
-  step here runs on this computer.
+  step here runs on this computer. The tool never downloads from photo links.
+- **Never show personal details in messages or logs.** Console output shows only file names,
+  counts and check results. Never show full links, file or link IDs, GPS coordinates, names or
+  phone numbers. Exact values go only into files inside gitignored folders (the Excel reports,
+  `work/`, `index/`).
 - **Before committing, check `git status`.** If a photo, PDF or spreadsheet shows up, stop and
   fix `.gitignore` first.
 - `ground_truth.csv` is committed. It holds only file names, counts and short notes, with no
@@ -76,7 +87,10 @@ loaded") and plus codes are decoded using the printed lat/long instead.
 
 ## Run
 
-1. Put the photos in `samples\` (or change `paths.photos_dir` in `config.yaml`).
+1. Put the photos in `samples\`, or point `paths.photos_dir` in `config.yaml` (or
+   `--photos-dir`) at another folder. This can be a **OneDrive-synced SharePoint folder**: sync
+   it with the OneDrive app, then use its local path. The tool only reads local files; it
+   never downloads from links.
 2. Make a manifest template listing every photo:
    ```powershell
    python check_photos.py --make-manifest
@@ -91,8 +105,48 @@ loaded") and plus codes are decoded using the printed lat/long instead.
      a bare name is saved in `reports\`)
    - `reports\annotated\<report name>\<photo>_annotated.jpg`: one per photo
 
-Other options: `--photos-dir`, `--records`, `--pin-directory` and `--config` override the
-paths in `config.yaml`.
+Other options: `--photos-dir`, `--records`, `--pin-directory`, `--index` and `--config`
+override the paths in `config.yaml`.
+
+### EXIF cross-check: how it works
+
+Photos straight from the phone carry EXIF written by the camera. Each check below FLAGs (never
+FAILs), and every threshold is under `checks.exif` in the config:
+
+| Check | FLAG when |
+|---|---|
+| Capture time | Differs from the stamp's date/time by more than `max_time_diff_minutes` (2) |
+| GPS | More than `max_gps_distance_m` (100 m) from the stamp's lat/long |
+| Time zone | EXIF offset differs from the stamp's `GMT +05:30` |
+| Editing software | EXIF names an editor from `editor_keywords` (Snapseed, PicsArt, Photoshop…) |
+| App marker | EXIF exists but doesn't mention *GPS Map Camera* (`require_app_marker`) |
+
+Photos forwarded via WhatsApp lose their EXIF, so **no EXIF = NOT_RUN** (grey), not a FLAG.
+
+### Duplicate index: how it works
+
+Every photo checked is remembered in `index/photo_index.sqlite`. This stores only
+fingerprints, never the photo:
+- file hash and perceptual hash;
+- about 1,000 ORB feature points;
+- file name, batch, photo date, and the date it was checked.
+
+A new photo is compared with the index in four steps:
+
+1. **Exact file-hash lookup.**
+2. **Perceptual-hash search** over every stored photo, which catches resized or recompressed
+   copies.
+3. **Feature voting.** The photo's strongest feature points are looked up in a fast
+   nearest-neighbour index of every stored photo's points. Only the few photos with the most
+   "votes" become candidates, which is what catches crops.
+4. **Detailed matching** (RANSAC) on those candidates only.
+
+The reason names the earlier photo, for example: *"Exact copy (identical file) of
+class-photo.jpg from batch B-12, photo date 09/09/2026, checked on 03/11/2026"*.
+
+Re-checking the same file for the same batch is recognised as a re-check, not a duplicate.
+Deleting `index/photo_index.sqlite` starts the history afresh. Fingerprints come from real
+people's photos, so `index/` is gitignored.
 
 ### Distance check: how it works
 
@@ -219,6 +273,35 @@ error.
 Current ground truth: 2 photos, both counted exactly by both detectors. That's too few to
 mean much yet.
 
+### Pilot results on real photos (12 MP)
+
+The pilot used 21 real photos and compared them with the Excel counts. Those are a field
+worker's estimates, not verified truth.
+
+| Person-detector setting | Within ±1 of Excel | Average difference | Time per photo |
+|---|---|---|---|
+| full image + 2×2 tiles | 5 of 21 | 4.0 people | ~7 s |
+| full image + 3×3 tiles | 6 of 21 | 4.5 people | ~10 s |
+| full image + 4×4 tiles | 8 of 21 | 3.1 people | ~15 s |
+
+Deep classrooms with many small back-row heads benefit from finer tiles. The config default
+is still 2×2 until verified counts show which setting is right.
+
+To compare settings on your own photos:
+
+```powershell
+python evaluate_headcount.py --ground-truth "real data\Partial Data worksheet.xlsx" ^
+    --file-column "photo url" --count-column "total students" --photos-dir "real data" ^
+    --tiles 4 2 3 --review-csv work\headcount_review.csv
+```
+
+This writes `work\headcount_review.csv`:
+- one row per photo, with the counts at each setting;
+- `NEEDS REVIEW` where the first setting differs by more than ±1;
+- an empty `verified_count` column for a reviewer to fill in from the numbered boxes.
+
+Re-running keeps any `verified_count` values already filled in.
+
 ## Speed
 
 Measured on this laptop (12 CPU threads, no GPU):
@@ -226,15 +309,21 @@ Measured on this laptop (12 CPU threads, no GPU):
 | Step | Time |
 |---|---|
 | Stamp OCR | ~3.8 s per photo |
-| Person detector (full photo + 4 tiles) | ~4.3 s per photo |
-| Face detector, hashes, feature extraction | ~0.5 s per photo |
-| **Total per photo** | **~6–9 s** |
-| Duplicate comparison | ~0.01 s per *pair* of photos |
+| Person detector, 2×2 tiles (samples, 2 MP) | ~4.3 s per photo |
+| Whole check per photo, 12 MP pilot photos | ~7 s (2×2 tiles) / ~15 s (4×4 tiles) |
+| Duplicate check: fingerprint + index search | ~0.07 s per photo while building; ~0.01 s against an existing index |
 
-For 1,000 photos, that's about **2 hours** of per-photo work, plus about **1.4 hours** of
-duplicate comparison. The duplicate stage compares every pair (~500,000 pairs), so it grows
-with the square of the photo count. Each report's *Run Info* sheet logs the per-photo times,
-the total and the duplicate stage, and the console prints them.
+**For 1,000 photos:** about **2 hours** at 2×2 tiles or **4 hours** at 4×4 tiles. The duplicate
+stage adds only about **2 minutes**; the old every-pair comparison would have taken ~84
+minutes.
+
+**Benchmark** (`python tests\benchmark_duplicates.py`): 1,000 synthetic images plus the
+samples are indexed in 132 s. All six test copies are still caught: exact, resized,
+recompressed, cropped (665 matching points), heavily cropped (420) and edited stamp. There
+were 0 false matches.
+
+Each report's *Run Info* sheet logs the per-photo times, the total and the duplicate stage,
+and the console prints them.
 
 ## Testing
 
@@ -248,6 +337,8 @@ The test set covers:
 
 - exact, resized, recompressed and cropped copies
 - a copy with an edited stamp (weekday, time and latitude changed)
+- two copies with phone-style EXIF (one consistent, one with wrong time and GPS and editing
+  software) and one photo cropped above the stamp ("no stamp found")
 - a batch that matches a photo (to exercise PASS)
 - photos with no batch, an unknown batch, and a missing file
 - a **synthetic** PIN directory (`pincode_SYNTHETIC_test.csv`, made-up offices and coordinates)
@@ -266,10 +357,13 @@ The test set covers:
   Both were well lit and facing the camera. Expect more disagreement (so more FLAGs) with dark
   photos, people facing away, or very large groups. On a heavily cropped copy, the combined
   count was off by 1–2.
-- **Duplicate stage at scale.** At several thousand photos, the every-pair duplicate comparison
-  becomes the slowest step (see *Speed*).
+- **Duplicate index at large scale.** The fast lookup is rebuilt when a run starts. That takes
+  about 2 s per 1,000 indexed photos, so about 3–4 minutes at 100,000. Beyond that, a
+  persistent nearest-neighbour index would be needed.
+- **Headcount on real photos.** Against the Excel counts, the model mostly counts *fewer*
+  people, especially in deep classrooms where back-row heads are small. Some people also sit
+  behind the stamp, in the excluded zone. Whether the model or the Excel count is wrong in each
+  case is decided only after reviewers fill in `verified_count`.
 - **Cropped stamps.** When a photo is cropped so the stamp is cut off, the stamp checks are
   FLAG ("could not read"). The duplicate check still catches the crop.
-- **Duplicates across runs.** Duplicates are only found among the photos in one run. Include
-  earlier photos in the manifest to catch reuse across months.
 - **Non-image files.** Only image files are checked. PDFs in the folder are listed as skipped.

@@ -13,18 +13,14 @@ Usage:
 
 import argparse
 import csv
-import hashlib
 import logging
 import re
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from itertools import combinations
 from pathlib import Path
 
-import cv2
-import imagehash
 import numpy as np
 import openpyxl
 import yaml
@@ -33,6 +29,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from PIL import Image, ImageOps
 
+from dup_index import DuplicateIndex, Fingerprint, fingerprint
+from exif_data import ExifInfo, read_exif
 from headcount import HeadcountDetector, HeadcountResult
 from pin_directory import PinDirectory, distance_km
 
@@ -75,6 +73,22 @@ class Stamp:
     ocr_source: str = ""  # "stamp crop" or "full image"
     box: tuple[int, int, int, int] | None = None  # x0, y0, x1, y1 of the stamp text, in photo pixels
 
+    @property
+    def status(self) -> str:
+        """'read' (all key fields), 'unreadable' (stamp seen, fields missing) or 'not found'."""
+        fields = (self.pin, self.latitude, self.longitude, self.date, self.time)
+        if all(f is not None for f in fields):
+            return "read"
+        if any(f is not None for f in fields) or self.place or "map camera" in self.raw_text.lower():
+            return "unreadable"
+        return "not found"
+
+    def missing(self, what: str) -> str:
+        """Reason text for a field that couldn't be used, separating 'no stamp' from 'unreadable'."""
+        if self.status == "not found":
+            return "No GPS Map Camera stamp found on the photo."
+        return f"Stamp found, but its {what} could not be read; check the photo."
+
 
 @dataclass
 class PhotoResult:
@@ -82,12 +96,11 @@ class PhotoResult:
     batch_number: str
     path: Path
     stamp: Stamp = field(default_factory=Stamp)
-    sha256: str = ""
-    phash: imagehash.ImageHash | None = None
-    features: tuple | None = None  # ORB (keypoints, descriptors) for crop detection
+    fingerprint: Fingerprint | None = None  # hashes + ORB features for the duplicate index
     headcount: HeadcountResult | None = None
     headcount_confidence: str = ""
     distance_km: float | None = None
+    exif: ExifInfo = field(default_factory=ExifInfo)
     seconds: float | None = None
     annotated: Path | None = None
     checks: dict[str, Check] = field(default_factory=dict)
@@ -305,7 +318,7 @@ def check_date(stamp: Stamp, batch: Batch | None, cfg: dict) -> Check:
     if batch.training_date is None:
         return Check(FLAG, f"Cannot check date: batch {batch.batch_number} has no Date of Training.")
     if stamp.date is None:
-        return Check(FLAG, "Could not read a date from the photo stamp; check the photo manually.")
+        return Check(FLAG, stamp.missing("date"))
     tol = cfg["checks"]["date"]["tolerance_days"]
     diff = (stamp.date - batch.training_date).days
     stamp_s, batch_s = stamp.date.strftime("%d/%m/%Y"), batch.training_date.strftime("%d/%m/%Y")
@@ -317,7 +330,7 @@ def check_date(stamp: Stamp, batch: Batch | None, cfg: dict) -> Check:
 
 def check_weekday(stamp: Stamp, cfg: dict) -> Check:
     if stamp.date is None or stamp.weekday is None:
-        return Check(FLAG, "Could not read both the weekday and the date from the stamp.")
+        return Check(FLAG, stamp.missing("weekday and date"))
     actual = WEEKDAYS[stamp.date.weekday()]
     if stamp.weekday != actual:
         return Check(cfg["checks"]["weekday"]["mismatch_status"],
@@ -341,9 +354,11 @@ def plus_code_reference(stamp: Stamp, batch: Batch | None,
 def check_plus_code(stamp: Stamp, batch: Batch | None, pins: PinDirectory | None, cfg: dict) -> Check:
     pc = cfg["checks"]["plus_code"]
     if stamp.plus_code is None:
+        if stamp.status == "not found":
+            return Check(FLAG, stamp.missing("plus code"))
         return Check(pc["missing_status"], "No plus code (e.g. V3C5+7R3) read from the stamp address.")
     if stamp.latitude is None or stamp.longitude is None:
-        return Check(FLAG, f"Plus code {stamp.plus_code} read, but no lat/long to compare it with.")
+        return Check(FLAG, stamp.missing("lat/long (needed to compare with the plus code)"))
     ref = plus_code_reference(stamp, batch, pins)
     try:
         code = stamp.plus_code
@@ -368,7 +383,7 @@ def check_distance(stamp: Stamp, batch: Batch | None, pins: PinDirectory | None,
     """Stamp lat/long vs the nearest post office of the batch PIN. Never FAILs: the PIN data is approximate."""
     lc = cfg["checks"]["location"]
     if stamp.latitude is None or stamp.longitude is None:
-        return Check(FLAG, "No lat/long read from the stamp."), None
+        return Check(FLAG, stamp.missing("lat/long")), None
     if batch is None or batch.pin is None:
         return Check(FLAG, "No batch PIN to measure distance from."), None
     if pins is None:
@@ -411,11 +426,73 @@ def check_time(stamp: Stamp, cfg: dict) -> Check:
     start, end = _time_to_minutes(tc["earliest"]), _time_to_minutes(tc["latest"])
     t = _time_to_minutes(stamp.time) if stamp.time else None
     if t is None:
-        return Check(FLAG, "Could not read the time from the stamp.")
+        return Check(FLAG, stamp.missing("time"))
     if not start <= t <= end:
         return Check(FLAG, f"Photo taken at {stamp.time}, outside training hours "
                            f"{tc['earliest']}-{tc['latest']}.")
     return Check(PASS, f"Photo taken at {stamp.time}, within {tc['earliest']}-{tc['latest']}.")
+
+
+def exif_time_diff_minutes(stamp: Stamp, exif: ExifInfo) -> float | None:
+    if exif.taken_at is None or stamp.date is None or not stamp.time:
+        return None
+    mins = _time_to_minutes(stamp.time)
+    if mins is None:
+        return None
+    stamped = datetime.combine(stamp.date, datetime.min.time()).replace(hour=mins // 60, minute=mins % 60)
+    return abs((exif.taken_at.replace(second=0) - stamped).total_seconds()) / 60
+
+
+def exif_gps_distance_m(stamp: Stamp, exif: ExifInfo) -> float | None:
+    if not exif.has_gps or stamp.latitude is None or stamp.longitude is None:
+        return None
+    return distance_km(exif.latitude, exif.longitude, stamp.latitude, stamp.longitude) * 1000
+
+
+def check_exif(stamp: Stamp, exif: ExifInfo, cfg: dict) -> Check:
+    """EXIF written by the phone vs the printed stamp. Never FAILs."""
+    ec = cfg["checks"]["exif"]
+    if not exif.present:
+        return Check(NOT_RUN, "No EXIF metadata (normal for photos forwarded via WhatsApp); nothing to cross-check.")
+    issues, ok = [], []
+
+    text = exif.text.lower()
+    editors = [k for k in ec["editor_keywords"] if k.lower() in text]
+    if editors:
+        issues.append(f"EXIF names editing software ({', '.join(editors)}).")
+    if ec["require_app_marker"] and ec["app_marker"].lower() not in text:
+        issues.append(f"EXIF does not mention {ec['app_marker']}; the stamp may have been added by another app.")
+
+    if exif.taken_at is None:
+        issues.append("EXIF has no capture time.")
+    elif stamp.date is None or not stamp.time:
+        issues.append(stamp.missing("date/time (needed to compare with EXIF)"))
+    else:
+        diff = exif_time_diff_minutes(stamp, exif)
+        if diff is not None and diff > ec["max_time_diff_minutes"]:
+            issues.append(f"EXIF capture time differs from the stamp by {diff:,.0f} min "
+                          f"(limit {ec['max_time_diff_minutes']}).")
+        else:
+            ok.append("time matches")
+
+    if not exif.has_gps:
+        issues.append("EXIF has no GPS position.")
+    elif stamp.latitude is None:
+        issues.append(stamp.missing("lat/long (needed to compare with EXIF GPS)"))
+    else:
+        dist = exif_gps_distance_m(stamp, exif)
+        if dist > ec["max_gps_distance_m"]:
+            issues.append(f"EXIF GPS is {dist:,.0f} m from the stamp's lat/long (limit {ec['max_gps_distance_m']} m).")
+        else:
+            ok.append(f"GPS within {dist:,.0f} m")
+
+    if ec["check_timezone"] and exif.offset and stamp.timezone:
+        if exif.offset.replace(" ", "") not in stamp.timezone.replace(" ", ""):
+            issues.append(f"EXIF time zone {exif.offset} differs from the stamp's {stamp.timezone}.")
+
+    if issues:
+        return Check(FLAG, " ".join(issues))
+    return Check(PASS, f"EXIF agrees with the stamp ({', '.join(ok)}).")
 
 
 def check_location(stamp: Stamp, batch: Batch | None, cfg: dict) -> Check:
@@ -424,7 +501,7 @@ def check_location(stamp: Stamp, batch: Batch | None, cfg: dict) -> Check:
     if batch.pin is None:
         return Check(FLAG, f"Cannot check location: batch {batch.batch_number} has no valid PIN code.")
     if stamp.pin is None:
-        return Check(FLAG, "Could not read a PIN code from the photo stamp; check the photo manually.")
+        return Check(FLAG, stamp.missing("PIN code"))
     if stamp.pin != batch.pin:
         return Check(FAIL, f"Photo PIN {stamp.pin} ({stamp.place}) does not match batch PIN {batch.pin}"
                            f" ({batch.panchayat}).")
@@ -473,64 +550,46 @@ def check_headcount(res: HeadcountResult, batch: Batch | None, cfg: dict) -> Che
     return Check(PASS, f"{res.combined_count} people counted, expected {expected} ({how}). {counts}")
 
 
-ORB = cv2.ORB_create(2000)
+MATCH_LABELS = {"exact": "Exact copy", "near": "Near-duplicate", "crop": "Likely cropped/edited copy"}
 
 
-def orb_features(img: Image.Image, mask_bottom: float) -> tuple:
-    gray = np.array(img.convert("L"))
-    scale = 1000 / max(gray.shape)
-    gray = cv2.resize(gray, None, fx=scale, fy=scale)
-    mask = np.full(gray.shape, 255, np.uint8)
-    mask[int(gray.shape[0] * (1 - mask_bottom)):, :] = 0
-    return ORB.detectAndCompute(gray, mask)
-
-
-def orb_inliers(a: tuple, b: tuple) -> int:
-    """Number of matched points consistent with one geometric transform (crop/resize)."""
-    (ka, da), (kb, db) = a, b
-    if da is None or db is None or len(da) < 2 or len(db) < 2:
-        return 0
-    pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(da, db, k=2)
-    good = [m for m, n in (p for p in pairs if len(p) == 2) if m.distance < 0.75 * n.distance]
-    if len(good) < 8:
-        return 0
-    src = np.float32([ka[m.queryIdx].pt for m in good])
-    dst = np.float32([kb[m.trainIdx].pt for m in good])
-    _, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
-    return int(mask.sum()) if mask is not None else 0
-
-
-def find_duplicates(results: list[PhotoResult], cfg: dict) -> None:
+def find_duplicates(results: list[PhotoResult], index: DuplicateIndex, cfg: dict) -> None:
+    """Check each photo against the persistent index (earlier runs and earlier photos in this run)."""
     dc = cfg["checks"]["duplicates"]
-    hits: dict[str, list[str]] = {r.photo_file: [] for r in results}
-    worst: dict[str, str] = {r.photo_file: PASS for r in results}
+    hits: dict[int, list[tuple[str, str]]] = {id(r): [] for r in results}  # (status, text)
+    by_pos: dict[int, PhotoResult] = {}
 
-    def mark(a: PhotoResult, b: PhotoResult, status: str, why: str):
-        for x, y in ((a, b), (b, a)):
-            hits[x.photo_file].append(f"{why} {y.photo_file} (batch {y.batch_number or 'none'})")
-            if SEVERITY[status] > SEVERITY[worst[x.photo_file]]:
-                worst[x.photo_file] = status
-
-    usable = [r for r in results if r.sha256]
-    for a, b in combinations(usable, 2):
-        if a.sha256 == b.sha256:
-            mark(a, b, dc["exact_status"], "Exact copy (identical file) of")
-            continue
-        dist = a.phash - b.phash
-        if dist <= dc["phash_max_distance"]:
-            mark(a, b, dc["near_status"], f"Near-duplicate (perceptual distance {dist}) of")
-            continue
-        inliers = orb_inliers(a.features, b.features)
-        if inliers >= dc["feature_min_inliers"]:
-            mark(a, b, dc["near_status"], f"Likely cropped/edited copy ({inliers} matching points) of")
+    def describe(rec, m_kind, detail, this_run: bool) -> str:
+        when = "earlier in this run" if this_run else f"checked on {rec.checked_on}"
+        return (f"{MATCH_LABELS[m_kind]} ({detail}) of {rec.file_name} from batch {rec.batch or 'none'}, "
+                f"photo date {rec.photo_date or 'unknown'}, {when}")
 
     for r in results:
-        if not r.sha256:
+        if r.fingerprint is None:
             continue
-        if hits[r.photo_file]:
-            r.checks["duplicate"] = Check(worst[r.photo_file], "; ".join(hits[r.photo_file]) + ".")
+        photo_date = r.stamp.date.strftime("%d/%m/%Y") if r.stamp.date else (
+            r.exif.taken_at.strftime("%d/%m/%Y") if r.exif.taken_at else None)
+        matches, pos = index.check_and_add(r.fingerprint, r.photo_file, r.batch_number or None, photo_date)
+        by_pos[pos] = r
+        for m in matches:
+            status = dc["exact_status"] if m.kind == "exact" else dc["near_status"]
+            this_run = m.record.run_id == index.run_id
+            hits[id(r)].append((status, describe(m.record, m.kind, m.detail, this_run)))
+            other = by_pos.get(m.pos)
+            if this_run and other is not None:  # tell the earlier photo of this run about the later one too
+                rec = index.records[pos]
+                hits[id(other)].append((status, describe(rec, m.kind, m.detail, True)))
+
+    for r in results:
+        if r.fingerprint is None:
+            continue
+        found = hits[id(r)]
+        if found:
+            worst = max((s for s, _ in found), key=SEVERITY.get)
+            r.checks["duplicate"] = Check(worst, "; ".join(t for _, t in found) + ".")
         else:
-            r.checks["duplicate"] = Check(PASS, f"No duplicates among the {len(usable)} photos checked.")
+            r.checks["duplicate"] = Check(PASS, f"No duplicates among {len(index):,} indexed photos "
+                                                f"(this run and earlier runs).")
 
 
 # ---------------------------------------------------------------- run
@@ -560,9 +619,13 @@ def process(manifest: list[tuple[str, str]], batches: dict[str, Batch], cfg: dic
         print(f"[{i}/{len(manifest)}] {photo_file}  {r.seconds:.1f}s")
 
     started = time.perf_counter()
-    find_duplicates(results, cfg)  # compares every pair, so grows with the square of the photo count
-    timing = {"duplicate_seconds": round(time.perf_counter() - started, 1),
-              "pairs": len(results) * (len(results) - 1) // 2}
+    index = DuplicateIndex(cfg["paths"]["index_file"], cfg["checks"]["duplicates"])
+    loaded = len(index)
+    find_duplicates(results, index, cfg)
+    index.save()
+    index.close()
+    timing = {"duplicate_seconds": round(time.perf_counter() - started, 1), "index_before": loaded,
+              "index_after": len(index)}
     return results, timing
 
 
@@ -576,13 +639,13 @@ def check_one(r: PhotoResult, batches: dict[str, Batch], cfg: dict, reader: "Sta
         r.error = f"File not found in {cfg['paths']['photos_dir']}."
         return
     try:
-        r.sha256 = hashlib.sha256(r.path.read_bytes()).hexdigest()
+        raw = r.path.read_bytes()
         img = open_photo(r.path)
     except Exception as e:  # unreadable / not an image
-        r.error, r.sha256 = f"Could not open image: {e}", ""
+        r.error = f"Could not open image: {e}"
         return
-    r.phash = imagehash.phash(img)
-    r.features = orb_features(img, cfg["checks"]["duplicates"]["feature_mask_bottom"])
+    dc = cfg["checks"]["duplicates"]
+    r.fingerprint = fingerprint(raw, img, dc["features_per_photo"], dc["feature_mask_bottom"])
     r.stamp = reader.read(img)
 
     batch = batches.get(r.batch_number) if r.batch_number else None
@@ -596,6 +659,8 @@ def check_one(r: PhotoResult, batches: dict[str, Batch], cfg: dict, reader: "Sta
     r.checks["weekday"] = check_weekday(r.stamp, cfg)
     r.checks["plus_code"] = check_plus_code(r.stamp, batch, pins, cfg)
     r.checks["time"] = check_time(r.stamp, cfg)
+    r.exif = read_exif(r.path)
+    r.checks["exif"] = check_exif(r.stamp, r.exif, cfg)
 
     exclude = detector.exclude_rects(img.size, r.stamp.box)
     r.headcount = hc = detector.count(img, exclude)
@@ -612,8 +677,8 @@ def check_one(r: PhotoResult, batches: dict[str, Batch], cfg: dict, reader: "Sta
 # ---------------------------------------------------------------- report
 
 FILLS = {PASS: "C6EFCE", FLAG: "FFEB9C", FAIL: "FFC7CE", NOT_RUN: "D9D9D9", "NO PHOTOS": "FFEB9C"}
-CHECK_NAMES = ["date", "location", "distance", "weekday", "plus_code", "time", "duplicate", "headcount"]
-CHECK_LABELS = {c: c.replace("_", " ").title() for c in CHECK_NAMES}
+CHECK_NAMES = ["date", "location", "distance", "weekday", "plus_code", "time", "exif", "duplicate", "headcount"]
+CHECK_LABELS = {c: c.replace("_", " ").title() for c in CHECK_NAMES} | {"exif": "EXIF"}
 
 
 def _style(ws, widths: dict[str, int]):
@@ -638,8 +703,10 @@ def write_report(results: list[PhotoResult], batches: dict[str, Batch], cfg: dic
 
     ws = wb.active
     ws.title = "Photos"
-    head = ["Photo", "Batch", "Overall", "Stamp place", "Stamp address", "Stamp PIN", "Plus code", "Latitude",
-            "Longitude", "Distance to batch PIN (km)", "Stamp weekday", "Stamp date", "Stamp time", "Timezone",
+    head = ["Photo", "Batch", "Overall", "Stamp status", "Stamp place", "Stamp address", "Stamp PIN", "Plus code",
+            "Latitude", "Longitude", "Distance to batch PIN (km)", "Stamp weekday", "Stamp date", "Stamp time",
+            "Timezone", "EXIF present", "EXIF capture time", "EXIF vs stamp time (min)", "EXIF GPS present",
+            "EXIF vs stamp GPS (m)", "EXIF camera", "EXIF software",
             "Headcount (combined)", "Expected headcount", "Face count", "Person count", "Headcount confidence",
             "Mean detection score", "Annotated image", "Processing time (s)"]
     for c in CHECK_NAMES:
@@ -650,16 +717,23 @@ def write_report(results: list[PhotoResult], batches: dict[str, Batch], cfg: dic
     for r in results:
         s, hc = r.stamp, r.headcount
         expected, _ = expected_headcount(batches.get(r.batch_number), cfg)
-        row = [r.photo_file, r.batch_number or "(none)", r.overall, s.place, s.address, s.pin, s.plus_code,
+        ex = r.exif
+        tdiff, gdist = exif_time_diff_minutes(s, ex), exif_gps_distance_m(s, ex)
+        row = [r.photo_file, r.batch_number or "(none)", r.overall, s.status if not r.error else None,
+               s.place, s.address, s.pin, s.plus_code,
                s.latitude, s.longitude, round(r.distance_km, 1) if r.distance_km is not None else None,
                s.weekday, s.date.strftime("%d/%m/%Y") if s.date else None, s.time, s.timezone,
+               "yes" if ex.present else "no", ex.taken_at.strftime("%d/%m/%Y %H:%M:%S") if ex.taken_at else None,
+               round(tdiff, 1) if tdiff is not None else None, "yes" if ex.has_gps else "no",
+               round(gdist) if gdist is not None else None, ex.camera or None, ex.software or None,
                hc.combined_count if hc else None, expected, hc.face_count if hc else None,
                hc.body_count if hc else None, r.headcount_confidence or None, hc.mean_score if hc else None,
                r.annotated.name if r.annotated else None, r.seconds]
         for c in CHECK_NAMES:
             chk = r.checks.get(c)
             row += [chk.status, chk.reason] if chk else [None, None]
-        row += [s.ocr_source, s.raw_text, r.sha256, str(r.phash) if r.phash else None, r.error]
+        fp = r.fingerprint
+        row += [s.ocr_source, s.raw_text, fp.sha256 if fp else None, f"{fp.phash:016x}" if fp else None, r.error]
         ws.append(row)
         if r.annotated:
             cell = ws.cell(ws.max_row, link_col)
@@ -709,7 +783,9 @@ def write_report(results: list[PhotoResult], batches: dict[str, Batch], cfg: dic
                  ("Photos processed", len(timed)),
                  ("Total processing time (s)", round(sum(timed), 1)),
                  ("Average per photo (s)", round(sum(timed) / len(timed), 2) if timed else None),
-                 ("Duplicate comparison (s)", f"{timing['duplicate_seconds']} for {timing['pairs']:,} photo pairs"),
+                 ("Duplicate check (s)", f"{timing['duplicate_seconds']} (index: {timing['index_before']:,} photos "
+                                         f"before this run, {timing['index_after']:,} after)"),
+                 ("Duplicate index", str(cfg["paths"]["index_file"])),
                  ("OCR engine", "RapidOCR (ONNX Runtime, models bundled locally; no network calls)"),
                  ("Date tolerance (days)", cfg["checks"]["date"]["tolerance_days"]),
                  ("Max distance from batch PIN (km)", cfg["checks"]["location"]["max_distance_km"]),
@@ -735,6 +811,7 @@ def main():
     ap.add_argument("--photos-dir", type=Path, help="Override paths.photos_dir from config")
     ap.add_argument("--records", type=Path, help="Override paths.records_file from config")
     ap.add_argument("--pin-directory", type=Path, help="Override paths.pin_directory from config")
+    ap.add_argument("--index", type=Path, help="Override paths.index_file (duplicate index) from config")
     ap.add_argument("--out", type=Path, help="Output path (.xlsx report, or .csv with --make-manifest)")
     args = ap.parse_args()
 
@@ -745,6 +822,8 @@ def main():
         cfg["paths"]["records_file"] = args.records.resolve()
     if args.pin_directory:
         cfg["paths"]["pin_directory"] = args.pin_directory.resolve()
+    if args.index:
+        cfg["paths"]["index_file"] = args.index.resolve()
 
     if args.make_manifest:
         make_manifest(cfg, args.out or Path("manifest_template.csv"))

@@ -4,6 +4,8 @@ Creates tests/data/ with:
   - exact, resized, recompressed and cropped copies (duplicate check)
   - a copy whose stamp was edited: weekday, time and latitude changed
     (weekday, time and plus code checks)
+  - two copies with phone-style EXIF: one consistent with the stamp, one with a
+    different time and GPS, editing software and no app marker (EXIF check)
   - a records file with an extra batch that matches Class-6 (date, PIN, 22
     learners + 1 trainer = 23 people), so the PASS path is exercised
   - a manifest that also covers: no batch, unknown batch, missing file
@@ -94,10 +96,32 @@ def build_pin_directory(dst: Path) -> None:
             f.write(f"TEST,TEST,TEST,{name},{pin},BO,Delivery,TEST,TEST,{lat},{lon}\n")
 
 
+def with_exif(src: Path, dst: Path, taken: str, lat: float, lon: float, model: str, software: str = "") -> None:
+    """Copy of a photo with phone-style EXIF (capture time, offset, GPS, camera)."""
+    from PIL.TiffImagePlugin import IFDRational
+
+    def dms(v):
+        v = abs(v)
+        d, m = int(v), int((v - int(v)) * 60)
+        return (IFDRational(d, 1), IFDRational(m, 1), IFDRational(round(((v - d) * 60 - m) * 60 * 1000), 1000))
+
+    im = Image.open(src)
+    exif = Image.Exif()
+    exif[0x0110] = model
+    if software:
+        exif[0x0131] = software
+    sub = exif.get_ifd(0x8769)
+    sub[0x9003] = taken
+    sub[0x9011] = "+05:30"
+    gps = exif.get_ifd(0x8825)
+    gps.update({1: "N" if lat >= 0 else "S", 2: dms(lat), 3: "E" if lon >= 0 else "W", 4: dms(lon)})
+    im.save(dst, quality=92, exif=exif)
+
+
 def main():
-    if DATA.exists():
-        shutil.rmtree(DATA)
-    PHOTOS.mkdir(parents=True)
+    PHOTOS.mkdir(parents=True, exist_ok=True)
+    for old in list(PHOTOS.iterdir()) + [p for p in DATA.glob("*") if p.is_file()]:
+        old.unlink()  # rebuild our own files; leave tests/data/synthetic (benchmark) alone
 
     shutil.copy(C6, PHOTOS / C6.name)
     shutil.copy(C7, PHOTOS / C7.name)
@@ -108,7 +132,13 @@ def main():
     im.save(PHOTOS / "copy_recompressed_class6.jpg", quality=40)
     im.crop((int(w * .1), int(h * .05), int(w * .95), int(h * .9))).save(PHOTOS / "copy_cropped_class6.jpg", quality=90)
     Image.open(C7).crop((0, 0, int(w * .8), int(h * .8))).save(PHOTOS / "copy_cropped_heavy_class7.jpg")
+    Image.open(C7).crop((0, 0, w, int(h * .62))).save(PHOTOS / "no_stamp_class7.jpg")  # cut above the stamp
     tamper_stamp(C6, PHOTOS / "tampered_stamp_class6.jpg")
+    # Stamp on Class-6 reads 25/08/2026 11:12 AM at 12.870779, 78.059266.
+    with_exif(C6, PHOTOS / "exif_match_class6.jpg", "2026:08:25 11:12:41", 12.870779, 78.059266,
+              "Test Phone :: Captured by - GPS Map Camera")
+    with_exif(C6, PHOTOS / "exif_mismatch_class6.jpg", "2026:08:25 15:40:00", 12.915, 78.059266,
+              "Test Phone", software="Snapseed 2.0")  # 4.5 h later, ~5 km north, edited, no app marker
 
     build_records(DATA / "records_test.xlsx")
     build_pin_directory(DATA / "pincode_SYNTHETIC_test.csv")
@@ -123,12 +153,16 @@ def main():
         "copy_cropped_class6.jpg,NO-SUCH-BATCH\n"
         "copy_cropped_heavy_class7.jpg,TN-VPM-KDM-001\n"
         "tampered_stamp_class6.jpg,TEST-KA-MATCH\n"
+        "exif_match_class6.jpg,TEST-KA-MATCH\n"
+        "exif_mismatch_class6.jpg,TEST-KA-MATCH\n"
+        "no_stamp_class7.jpg,TN-DPI-DPI-001\n"
         "missing_photo.jpg,TN-VPM-KDM-001\n", encoding="utf-8")
 
     subprocess.run([sys.executable, str(ROOT / "check_photos.py"),
                     "--photos-dir", str(PHOTOS),
                     "--records", str(DATA / "records_test.xlsx"),
                     "--pin-directory", str(DATA / "pincode_SYNTHETIC_test.csv"),
+                    "--index", str(DATA / "test_index.sqlite"),  # fresh each build; never the real index
                     "--manifest", str(DATA / "manifest_test.csv"),
                     "--out", "photo_check_test.xlsx"], check=True)
 
