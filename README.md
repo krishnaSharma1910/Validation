@@ -198,11 +198,17 @@ Colours: green = PASS, yellow = FLAG (needs a human look), red = FAIL.
    the whole photo and on four overlapping tiles, so small back-row people are found.
 4. Faces and bodies are paired up. The **combined** count is all bodies, plus faces with no
    body. This is the number that gets compared.
-5. Result:
+5. Result. Headcount only ever gives **PASS or FLAG, never FAIL**, because counting is
+   approximate. Every counted photo's row links to its annotated image; if that image
+   couldn't be written, the cell says *ANNOTATED IMAGE MISSING*.
    - **FLAG:** the two detectors disagree by more than the tolerance. The tool doesn't pick
      one; it asks for a human count.
    - **PASS:** combined is within ±tolerance of expected.
    - **FLAG:** combined is outside ±tolerance of expected.
+   - **Double-box fix** (`drop_nested_boxes`, off by default): tiling sometimes gives one
+     front-row person a body box plus a separate head-and-shoulders box. When on, a
+     "person only" box lying more than `nested_box_overlap` (70%) inside another person's box
+     is dropped. Dropped boxes are drawn thin orange, marked "dup".
 6. **Confidence:**
    - **High:** the detectors agree within tolerance.
    - **Medium:** they differ by up to 15%.
@@ -288,8 +294,9 @@ worker's estimates, not verified truth.
 | full image + 3×3 tiles | 6 of 21 | 4.5 people | ~10 s |
 | full image + 4×4 tiles | 8 of 21 | 3.1 people | ~15 s |
 
-Deep classrooms with many small back-row heads benefit from finer tiles. The config default
-is still 2×2 until verified counts show which setting is right.
+Deep classrooms with many small back-row heads benefit from finer tiles, so **4×4 is the
+default** (`checks.headcount.tiles: 4`). Set it to 2 for speed. One cost of 4×4: on a sample
+photo it also boxed a human-anatomy poster as a person.
 
 To compare settings on your own photos:
 

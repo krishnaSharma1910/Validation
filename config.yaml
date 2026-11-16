@@ -108,8 +108,17 @@ checks:
     face_min_size_frac: 0.010
     person_min_score: 0.35
     person_nms_iou: 0.45
-    tiles: 2                    # 2 = full image + 2x2 overlapping tiles (finds small back-row people)
+    # 4 = full image + 4x4 overlapping tiles. Finds small back-row people in deep
+    # classrooms (pilot: 8 of 21 within ±1 vs 5 with 2x2) at ~12-15 s per 12 MP photo
+    # instead of ~7 s. Use 2 for speed.
+    tiles: 4
     tile_overlap: 0.25
+    # Double-box fix: tiling sometimes gives one front-row person a full-body box
+    # plus a separate head-and-shoulders box. When on, a "person only" box (no face
+    # matched) lying more than nested_box_overlap inside another person's box is
+    # dropped as a duplicate. Off by default.
+    drop_nested_boxes: false
+    nested_box_overlap: 0.7
     # Stamp area: detections whose box lies more than this share inside the stamp
     # (or map thumbnail) are ignored; people partly behind the stamp still count.
     exclude_overlap: 0.6

@@ -36,6 +36,7 @@ class HeadcountResult:
     bodies: list = field(default_factory=list)   # [(x, y, w, h, score)]
     people: list[Person] = field(default_factory=list)
     ignored: list = field(default_factory=list)  # detections dropped as mostly inside the stamp area
+    nested: list[Person] = field(default_factory=list)  # person-only boxes dropped as duplicates
 
     @property
     def face_count(self) -> int:
@@ -218,7 +219,26 @@ class HeadcountDetector:
         for found, keep in ((self.detect_faces(bgr), faces), (self.detect_bodies(bgr), bodies)):
             for d in found:
                 (ignored if self._inside_fraction(d, exclude) > limit else keep).append(d)
-        return HeadcountResult(faces, bodies, self.combine(faces, bodies), ignored)
+        people, nested = self.combine(faces, bodies), []
+        if self.cfg.get("drop_nested_boxes"):
+            people, nested = self.drop_nested(people, self.cfg["nested_box_overlap"])
+        return HeadcountResult(faces, bodies, people, ignored, nested)
+
+    @classmethod
+    def drop_nested(cls, people: list[Person], limit: float) -> tuple[list[Person], list[Person]]:
+        """Drop 'person only' boxes lying more than `limit` inside another kept person's box.
+
+        Smallest boxes are judged first, so of two nested person-only boxes the
+        inner one goes. Boxes with a face are never dropped.
+        """
+        kept = list(people)
+        dropped = []
+        for p in sorted((p for p in people if p.source == "person"), key=lambda p: p.box[2] * p.box[3]):
+            others = [(o.box[0], o.box[1], o.box[0] + o.box[2], o.box[1] + o.box[3]) for o in kept if o is not p]
+            if cls._inside_fraction(p.box, others) > limit:
+                kept.remove(p)
+                dropped.append(p)
+        return kept, dropped
 
     # ------------------------------------------------------------ annotation
 
@@ -234,6 +254,11 @@ class HeadcountDetector:
                         (x0 + 6, y0 - int(8 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, (160, 160, 160), thick)
         for d in res.ignored:  # thin grey: detections dropped as mostly inside the stamp area
             cv2.rectangle(vis, (d[0], d[1]), (d[0] + d[2], d[1] + d[3]), (160, 160, 160), 1)
+        for p in res.nested:  # thin orange with "dup": person-only boxes dropped as duplicates
+            x, y, bw, bh = p.box
+            cv2.rectangle(vis, (x, y), (x + bw, y + bh), (0, 200, 255), 1)
+            cv2.putText(vis, "dup", (x + 3, y + int(18 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * scale,
+                        (0, 200, 255), 1)
 
         for f in res.faces:  # thin cyan: every face the face detector saw
             cv2.rectangle(vis, (f[0], f[1]), (f[0] + f[2], f[1] + f[3]), (255, 255, 0), 1)
@@ -253,7 +278,7 @@ class HeadcountDetector:
         bar = np.full((bar_h, w, 3), 32, np.uint8)
         cv2.putText(bar, header, (10, int(28 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.75 * scale, (255, 255, 255), thick)
         cv2.putText(bar, "green = person+face   orange = person only   magenta = face only   cyan = face   "
-                         "grey = ignored (in stamp area)",
+                         "grey = ignored (in stamp area)   thin orange 'dup' = dropped duplicate",
                     (10, int(58 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, (200, 200, 200), 1)
         vis = np.vstack([bar, vis])
 

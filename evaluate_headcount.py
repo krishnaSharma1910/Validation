@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 import openpyxl
+import yaml
 from openpyxl.styles import Font
 
 from check_photos import StampReader, _style, count_agrees, load_config, open_photo
@@ -275,6 +276,8 @@ def main():
     ap.add_argument("--photos-dir", type=Path, help="Override paths.photos_dir from config")
     ap.add_argument("--tiles", type=int, nargs="+", help="Person-detector tile settings to compare (default: config)")
     ap.add_argument("--review-csv", type=Path, help="Write a review sheet (keeps existing verified_count values)")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="Override a config value for this run, e.g. checks.headcount.drop_nested_boxes=true")
     ap.add_argument("--compare-review", type=Path,
                     help="Only compare model, Excel and reviewer counts in an existing review sheet (no detection)")
     ap.add_argument("--worst", type=int, default=10, help="How many largest differences to list")
@@ -284,6 +287,16 @@ def main():
     cfg = load_config(args.config)
     if args.photos_dir:
         cfg["paths"]["photos_dir"] = args.photos_dir.resolve()
+    for item in args.set:
+        key, _, value = item.partition("=")
+        *parents, last = key.strip().split(".")
+        node = cfg
+        for p in parents:
+            node = node[p]
+        if last not in node:
+            sys.exit(f"--set: unknown config key '{key}'")
+        node[last] = yaml.safe_load(value)
+        print(f"Config override: {key} = {node[last]!r}")
     if args.compare_review:
         compare_review(args.compare_review, cfg)
         return

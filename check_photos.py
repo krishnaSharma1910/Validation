@@ -749,10 +749,13 @@ def write_report(results: list[PhotoResult], batches: dict[str, Batch], cfg: dic
         fp = r.fingerprint
         row += [s.ocr_source, s.raw_text, fp.sha256 if fp else None, f"{fp.phash:016x}" if fp else None, r.error]
         ws.append(row)
-        if r.annotated:
-            cell = ws.cell(ws.max_row, link_col)
+        cell = ws.cell(ws.max_row, link_col)
+        if r.annotated and r.annotated.is_file():
             cell.hyperlink = str(r.annotated)
             cell.font = Font(color="0563C1", underline="single")
+        elif "headcount" in r.checks:  # never leave a counted photo without saying where its image is
+            cell.value = "ANNOTATED IMAGE MISSING"
+            cell.font = Font(color="C00000", bold=True)
     _style(ws, {"Photo": 34, "Batch": 18, "Stamp place": 26, "Stamp address": 40, "OCR raw text": 45,
                 "SHA-256": 30, "Annotated image": 34, **{f"{CHECK_LABELS[c]} reason": 50 for c in CHECK_NAMES}})
 
