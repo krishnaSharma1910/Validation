@@ -127,3 +127,57 @@ checks:
     exclude_regions:
       - {left: 0.30, top: 0.69, right: 0.89, bottom: 0.98}   # stamp box + "GPS Map Camera" label
       - {left: 0.11, top: 0.74, right: 0.30, bottom: 0.98}   # map thumbnail
+
+# ---------------------------------------------------------------- documents
+# check_documents.py: reads a document into a schema, then checks the values.
+documents:
+  engine: local              # local (RapidOCR, on this computer) | sarvam (cloud)
+  rows_dir: work/documents   # extracted rows (contain personal data; gitignored)
+  reports_dir: reports/documents
+  local:
+    render_dpi: 300          # only for PDF pages that aren't a single photo
+    min_confidence: 0.5      # ignore OCR fragments below this score
+    column_tolerance: 0.5    # text may start this many text-heights left of its column header
+    slope_strip_rows: 12     # row slope is measured per strip of this many text-heights (perspective)
+  sarvam:
+    # Sends the document to Sarvam's cloud. Keep false until approved and funded.
+    enabled: false
+    poll_seconds: 5
+    timeout_seconds: 600
+  schemas:
+    panchayat_report:
+      # Single fields: regex on text outside the table; group 1 is the value.
+      fields:
+        panchayat_number: {pattern: 'Panchayat\s*#?\s*(\d+)', description: "Panchayat number in the title, e.g. 12"}
+        panchayat_name: {pattern: 'Panchayat\s*#?\s*\d+\s*[:;.\-]?\s*(\S.*)', description: "Panchayat name in the title"}
+        stated_total: {pattern: 'Entries\s*[:;.]?\s*(\d+)', description: "Total beneficiaries / entries stated above the table"}
+        period: {pattern: '\(\s*([A-Za-z]+\s+(?:to|lo|t0)\s+[A-Za-z]+)\s*\)', description: "Report period in the title or footer, e.g. May to August"}
+      table:
+        description: "One item per table row, in printed order, across all pages"
+        min_cells_per_row: 3   # fewer filled columns = footer / page number, not a row
+        columns:               # header: words printed in the header row (matched loosely)
+          serial: {header: ["#", "S.No", "Sl No"], description: "Serial number (# column)"}
+          month: {header: ["Reporting Month", "Reporting", "Month"], description: "Reporting month"}
+          ip_name: {header: ["IP Name"], description: "Implementing partner (IP) name"}
+          name: {header: ["Name", "Beneficiary Name"], description: "Beneficiary name"}
+          phone: {header: ["Contact Number", "Phone", "Mobile"], description: "Contact number, digits exactly as printed"}
+          scheme: {header: ["Scheme Service Name", "Scheme"], multiline: true, description: "Scheme / service name (may wrap over two lines)"}
+          date: {header: ["E-Gov Date", "Date"], description: "E-Gov date exactly as printed"}
+  checks:
+    # Every check's status is configurable. All FLAG while the engine is local:
+    # an OCR misread can't be told apart from a real error until accuracy is measured.
+    low_confidence: {status: FLAG, threshold: 0.90}   # OCR score below this, even if the format is valid
+    missing_value: {status: FLAG}
+    row_count: {status: FLAG}            # rows read vs stated total
+    serial: {status: FLAG}               # continuous 1..N, no repeats
+    month: {status: FLAG}                # reporting month is a month name
+    phone: {status: FLAG, pattern: '^[6-9]\d{9}$'}   # checked after removing spaces and dashes only
+    phone_reuse: {status: FLAG, max_uses: 3}          # same phone on more rows than this
+    date:
+      status: FLAG
+      formats: ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y",
+                "%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%d-%b-%y"]   # Indian day-first order
+    date_month: {status: FLAG}           # date's month vs the row's reporting month
+    report_period:
+      status: FLAG
+      period_if_missing: null            # e.g. "May to August" when no period is printed

@@ -38,3 +38,6 @@ index/
 # Local working manifests (map real photos to batches)
 manifest.csv
 manifest_template.csv
+
+# secrets
+.env

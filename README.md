@@ -330,6 +330,57 @@ For each photo, and in total, this reports:
 A count *agrees* if it's within the tolerance of the verified range. The results are written to
 `work\headcount_review_comparison.csv`.
 
+## Reading documents (beneficiary reports)
+
+`check_documents.py` reads a document into a schema (fields plus table columns, set in
+`config.yaml` under `documents.schemas`) and checks the values.
+
+```powershell
+python check_documents.py samples\Panchayat_12_Dupatiya.pdf
+python check_documents.py samples\Panchayat_12_Dupatiya.pdf --reference work\documents\reference_panchayat12.csv
+```
+
+**Engines.** `documents.engine` picks one:
+
+- `local` (default): RapidOCR on this computer. Photographed pages are straightened
+  (row slope per strip of the page, column lean). The header row gives the column positions,
+  and text is grouped into rows. Scheme names wrapped over two lines are joined.
+- `sarvam`: Sarvam Document Intelligence schema extraction. It **sends the document to
+  Sarvam's cloud**, so it only runs when `documents.sarvam.enabled: true`. Otherwise it stops
+  before any network call. The key is read from `.env` (`SARVAM_API_KEY`, gitignored).
+
+**Checks** (panchayat report):
+
+- rows read = stated total
+- serial numbers continuous: gaps, repeats and out-of-order numbers are each reported
+- reporting month is a month name
+- phone is 10 digits starting 6–9; only spaces and dashes are removed first
+- date is valid in one of the configured formats (day first)
+- date's month = the row's reporting month
+- date is inside the report period printed in the title or footer
+  (`report_period.period_if_missing` when none is printed), and in the report's usual year
+- phone used on more than `phone_reuse.max_uses` rows (default 3)
+- empty values
+- OCR confidence below `low_confidence.threshold`, even if the format is valid
+
+Every check's status is configurable. All are FLAG while the engine is local: an OCR misread
+can't be told apart from a real error until accuracy is measured.
+
+**Nothing is auto-corrected.** Values are shown exactly as read. The normalised phone and date
+sit beside them for information only.
+
+**Outputs.** Both hold names and phone numbers, so both are gitignored. The console shows
+counts only.
+
+- `reports\documents\<name>.xlsx`, with three sheets: Summary, Rows (values, normalised
+  values, lowest confidence, status, reasons) and Checks (one line per finding).
+- `work\documents\<name>_rows.csv`
+
+**Accuracy.** `--reference` compares the engine's output with a hand-checked CSV. Columns:
+page, serial, month, ip_name, name, phone, scheme, date, verified, notes. It prints the share
+of cells exactly right per column, and the kinds of errors. The details go to
+`work\documents\<name>_accuracy_detail.csv`.
+
 ## Speed
 
 Measured on this laptop (12 CPU threads, no GPU):
