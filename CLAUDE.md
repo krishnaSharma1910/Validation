@@ -1,0 +1,91 @@
+# CLAUDE.md
+
+Guidance for Claude Code (and people) working in this repository. Read this first, then
+`docs/PROJECT_HISTORY.md` for what has been built and why, and `README.md` for how to run it.
+
+## What this is
+
+An in-house evidence validation tool for Nasscom Foundation training programmes. Field teams
+submit geotagged classroom photos (GPS Map Camera app) and beneficiary documents. The tool
+checks them locally and reports **PASS / FLAG / FAIL** with a plain-English reason per check,
+so a reviewer only has to look at the FLAGs and FAILs.
+
+Two parts:
+
+1. **Photo checker** (`check_photos.py`): reads the printed stamp with OCR and checks date,
+   PIN, distance, weekday, plus code, time, EXIF, duplicates and headcount against the
+   training records.
+2. **Document reader** (`check_documents.py` + `doc_extract.py`): extracts a document into a
+   schema (e.g. a panchayat beneficiary report) and checks the values.
+
+## Rules (non-negotiable; set by the project owner)
+
+- **Real people's data.** Photos (many of children), records, reports and extracted rows contain
+  faces, names, phone numbers and locations.
+- **Everything runs locally.** Never send images or data to a cloud API. The Sarvam engine is
+  the only cloud path. It stays disabled (`documents.sarvam.enabled: false`), and **no Sarvam
+  API call is made until the owner explicitly says so.**
+- **Data rule for messages and logs:** never print full links, file or link IDs, GPS
+  coordinates, names, phone numbers or any personal details. Show only file names, counts and
+  check results, and mask anything else (e.g. "link: [hidden]"). Exact values may only go into
+  files inside gitignored folders.
+- **No downloading from links.** Photos are read from a local folder (`paths.photos_dir`, which
+  can later point at a OneDrive-synced SharePoint folder). Never make requests to SharePoint
+  links.
+- **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. If
+  something needs a login, stop and ask. API keys live only in `.env` (gitignored). Never
+  hardcode, print or commit them.
+- **Never commit data.** Before every commit, run `git status` and check that no image, PDF,
+  spreadsheet or CSV of real data is staged. `.gitignore` covers `real data/`, `samples/`,
+  `reports/`, `data/`, `tests/data/`, `cache/`, `work/`, `index/`, `models/`, `.venv/`, `.env`
+  and all image/PDF/spreadsheet types.
+- **Never change `verified_count`** (or any reviewer-entered column) in review files. Tools may
+  only update their own detection columns, and must back up first.
+- **Never auto-correct an extracted value.** Show it as read and FLAG it for review.
+- **FLAG, not FAIL, while unmeasured.** Checks whose accuracy isn't measured yet default to
+  FLAG. Headcount and EXIF can only ever give PASS or FLAG. All thresholds live in
+  `config.yaml`.
+- **Licences:** no AGPL or non-commercial models or libraries.
+- **Way of working:** show a short plan before each new batch of work and wait for approval.
+  Commit only when asked.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `check_photos.py` | Photo checker CLI: stamp OCR + all photo checks + Excel report |
+| `headcount.py` | YuNet faces + YOLOX-L persons (full image + N×N tiles), matching, stamp-area filter, annotation |
+| `dup_index.py` | Persistent SQLite duplicate index (sha, perceptual hash, ORB features, FLANN-LSH, RANSAC) |
+| `exif_data.py` | EXIF reader for the EXIF cross-check |
+| `pin_directory.py` | India Post PIN directory (local CSV) and distance |
+| `evaluate_headcount.py` | Headcount accuracy harness, reviewer CSV merge, a/b/c comparison, `--set` overrides |
+| `doc_extract.py` | Document engine adapter: `local` (RapidOCR + table rebuild) and `sarvam` (disabled) |
+| `check_documents.py` | Document checks, Excel report, `--reference` accuracy |
+| `download_models.py` | Downloads the two headcount models into `models/` (checksums verified) |
+| `config.yaml` | Every path, threshold and status |
+| `tests/` | Synthetic test-set builder and duplicate benchmark |
+| `ground_truth.csv` | Hand counts for the two sample photos (no personal data) |
+
+## Setup
+
+Windows 11, Python 3.14 venv. In Git Bash, set `PYTHONIOENCODING=utf-8` for `±` in console
+output.
+
+```
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python download_models.py
+```
+
+The real photos, the records Excel and the sample PDF are **not** in the repository. Ask the
+owner for them through an approved channel, and keep them in the gitignored folders.
+
+## Git workflow
+
+- `master` is the stable branch. Don't push directly to it.
+- Work on a short-lived branch per task (e.g. `feature/declaration-form`,
+  `fix/poster-false-person`), then open a pull request into `master`. The other person reviews
+  and merges it.
+- Pull `master` before starting a branch. Keep pull requests small.
+- Each person commits with their own name/email set repo-locally (`git config user.email ...`
+  without `--global`).
