@@ -126,7 +126,9 @@ checks:
       enabled: true
       model: gender_vit/gender_vit.onnx
       labels: [female, male]   # model output order
-      min_confidence: 0.70     # lower = "unknown"
+      # 0.55: teenagers get lower scores than adults; on the 21 pilot photos 0.70 left 9% unknown,
+      # 0.55 leaves 1% and matches the Excel male/female counts better (12/21 vs 10/21 both within).
+      min_confidence: 0.55     # lower = "unknown"
       min_face_px: 20          # faces smaller than this (pixels) are too small to judge
       face_margin: 0.4         # crop = face + this share of its size on each side
       # People counted from a body box with no face found: classify the head area at the

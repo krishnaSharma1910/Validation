@@ -41,3 +41,6 @@ manifest_template.csv
 
 # secrets
 .env
+
+# personal Claude Code settings (each person keeps their own)
+.claude/settings.local.json

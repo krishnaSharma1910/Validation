@@ -112,13 +112,46 @@ owner for them through an approved channel, and keep them in the gitignored fold
 
 Krishna and Akshit have equal rights. Either of them can commit, push, open and merge pull
 requests (including their own), and push to `master`, **without waiting for the other's
-approval**.
+approval**. The rules below are what keep two people from clashing.
 
-- **Default:** work on a short-lived branch per task (e.g. `feature/declaration-form`,
-  `fix/poster-false-person`). Open a pull request into `master` and merge it yourself when it's
-  ready. Reviews are welcome, not required.
-- **Small fixes** may go straight to `master`.
-- Pull `master` before starting work, and again before merging. Keep changes small.
+### One-time setup (each person, in their own clone)
+
+```
+git config user.name  "<your name>"            # repo-local, never --global
+git config user.email "<your email>"
+git config pull.rebase true                    # pulling replays your work on top; no merge bubbles
+git config fetch.prune true                    # forget branches deleted on GitHub
+git config rebase.autoStash true               # pulling works even with uncommitted changes
+```
+
+`.gitattributes` keeps line endings the same on Windows and Mac/Linux, so diffs show only real
+changes.
+
+### Every session
+
+1. **Check for new work first.** A SessionStart hook (`.claude/hooks/git-sync-check.sh`)
+   fetches from GitHub and reports new commits on `master`, branches behind their remote, and
+   uncommitted changes. If `master` moved, run `git switch master && git pull` before doing
+   anything else, and tell the user what arrived (author and commit subjects).
+2. **Start each task on a fresh branch from the latest `master`**, named
+   `<person>/<topic>`, e.g. `krishna/gender-count`, `akshit/declaration-download`. Never work on
+   the other person's branch unless they ask; never two people on one branch.
+3. **Commit small and often**, with messages that say what changed and why.
+4. **Before pushing or merging:** `git fetch` then `git rebase origin/master` (or
+   `git pull --rebase origin master`). Re-run what you changed after the rebase.
+5. **Merge into `master`** by pull request (merge it yourself), or for a small fix push it
+   directly. Only fast-forwards or GitHub merges: **never `git push --force` to `master`**, and
+   never rewrite commits that are already on `master`.
+6. **After merging,** delete your branch on GitHub and locally.
+
+### When a conflict happens
+
+- It means you both changed the same lines. Don't pick a side blindly or discard the other
+  person's change: keep both where possible, and if the two changes really disagree (e.g. two
+  different thresholds), stop and ask the user.
+- `config.yaml` and `CLAUDE.md` are shared by everyone; change only the keys and sections your
+  task needs.
+- Never commit with conflict markers (`<<<<<<<`) left in a file.
 
 ### Keeping each other updated
 
@@ -126,9 +159,6 @@ Every change that reaches `master` must be visible to the other maintainer:
 
 - **Pull requests:** describe what changed and why. GitHub notifies the other maintainer
   (both should *Watch* the repository).
-- **Direct pushes to `master`:** use a commit message that explains the change, and say what it
-  did in the PR or commit the other will see.
+- **Direct pushes to `master`:** use a commit message that explains the change.
 - **Before ending a session** that pushed or merged anything, a Claude session gives its user a
   short summary to pass on: branch, what changed, and whether `master` moved.
-- Each person commits with their own name/email set repo-locally (`git config user.email ...`
-  without `--global`).

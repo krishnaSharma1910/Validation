@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/git-sync-check.sh\"",
+            "timeout": 30,
+            "statusMessage": "Checking GitHub for new changes..."
+          }
+        ]
+      }
+    ]
+  }
+}

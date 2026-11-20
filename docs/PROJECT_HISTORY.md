@@ -90,17 +90,21 @@ the same way before switching anything on.
   Rejected: InsightFace (non-commercial) and models with no stated licence.
 - **What gets classified:** each counted person's face, or, with no face found, the head area at
   the top of their body box (`head_from_body`).
-- **Unknown:** below `min_confidence` (0.70), the person is unknown, never guessed.
+- **Unknown:** below `min_confidence`, the person is unknown, never guessed. The cut-off was 0.70 and
+  is now 0.55: the model scores teenagers lower than adults, so at 0.70 clear faces were left
+  unknown (see the table).
 - **Status:** information only, so no PASS/FLAG/FAIL of its own.
 - **Reference:** the Excel's male/female columns were counted from the photos themselves
   (owner confirmed).
 
-| Against the Excel counts (±3), 21 photos | Faces only | With head area (default) |
-|---|---|---|
-| Male and female both within | 3/21 | 10/21 |
-| Male within | 5/21 | 11/21 |
-| Female within | 13/21 | 18/21 |
-| Unknown | 25% | 9% |
+| Against the Excel counts (±3), 21 photos | Faces only, cut-off 0.70 | + head area, 0.70 | + head area, 0.55 (default) |
+|---|---|---|---|
+| Male and female both within | 3/21 | 10/21 | 12/21 |
+| Male within | 5/21 | 11/21 | 13/21 |
+| Female within | 13/21 | 18/21 | 18/21 |
+| Unknown | 25% | 9% | 1% |
+
+Tighter face crops and a mirrored second look were also tried; neither helped.
 
 - **Remaining male shortfall:**
   - The total count is 45 people short (759 vs 804), mostly back-row boys.
