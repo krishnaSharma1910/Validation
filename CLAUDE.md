@@ -32,6 +32,13 @@ Two parts:
 - **No downloading from links.** Photos are read from a local folder (`paths.photos_dir`, which
   can later point at a OneDrive-synced SharePoint folder). Never make requests to SharePoint
   links.
+  - *Exception: declaration forms.* A one-off helper, `tools/download_declarations.py`,
+    separate from the checkers, may download only the Google Drive files listed in the
+    declaration mapping, using the maintainer's own Google login. Credentials and tokens stay
+    in `.env` or a gitignored folder and are never printed or committed. Files are saved
+    straight into a gitignored folder on the local machine, with read-only access. No data is
+    sent to any cloud AI, browser agent or third party. The console shows counts only, never
+    links or IDs. The checkers themselves still never download.
 - **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. If
   something needs a login, stop and ask. API keys live only in `.env` (gitignored). Never
   hardcode, print or commit them.
