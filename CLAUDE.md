@@ -34,9 +34,9 @@ Two parts:
   links.
   - *Exception: declaration forms.* A one-off helper, `tools/download_declarations.py`,
     separate from the checkers, may download only the Google Drive files listed in the
-    declaration mapping, using the maintainer's own Google login. Credentials and tokens stay
-    in `.env` or a gitignored folder and are never printed or committed. Files are saved
-    straight into a gitignored folder on the local machine, with read-only access. No data is
+    declaration mapping, using the maintainer's own Google login with a read-only Google Drive
+    scope. Credentials and tokens stay only in `.env` and are never printed or committed. Files
+    are saved straight into a gitignored folder on the local machine. No data is
     sent to any cloud AI, browser agent or third party. The console shows counts only, never
     links or IDs. The checkers themselves still never download.
 - **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. If
