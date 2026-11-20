@@ -65,8 +65,12 @@ cd "C:\Users\Krishna Sharma\Desktop\Validation"
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-python download_models.py      # ~220 MB into models\, checksums verified
+python download_models.py      # ~560 MB into models\, checksums verified
 ```
+
+The male/female split needs one more, one-time step: converting its model to ONNX. That needs
+PyTorch, so it runs in a throwaway environment; the steps are at the top of
+`export_gender_model.py`. To skip the split, set `checks.headcount.gender.enabled: false`.
 
 ### PIN code directory (for the distance check)
 
@@ -214,8 +218,21 @@ Colours: green = PASS, yellow = FLAG (needs a human look), red = FAIL.
    - **Medium:** they differ by up to 15%.
    - **Low:** they differ by more than that.
 
+7. **Male / female split** (`gender`, on by default). Each counted person whose face was found
+   gets the face crop classified as male or female. The model is a ViT trained on FairFace
+   (Apache-2.0; FairFace includes Indian faces and ages 10–19). These people count as
+   **unknown**, never guessed:
+   - no face was found (seen from behind, hidden);
+   - the face is smaller than `min_face_px`;
+   - the model is less than `min_confidence` sure.
+
+   The report shows Male / Female / Unknown (estimate), and they add up to the combined count.
+   It is an appearance-based estimate for checking evidence, not a statement about anyone. It
+   gives no PASS or FAIL of its own. `python evaluate_gender.py` measures it against the
+   male and female counts in an Excel sheet.
+
 **Annotated image:** each counted person has a numbered box, so a reviewer can check the count
-at a glance.
+at a glance. With the split on, each number has M, F or ? after it.
 
 - Green box: body and face both found.
 - Orange box: body only.

@@ -682,7 +682,9 @@ def check_one(r: PhotoResult, batches: dict[str, Batch], cfg: dict, reader: "Sta
     r.checks["headcount"] = check_headcount(hc, batch, cfg)
     expected, _ = expected_headcount(batch, cfg)
     header = (f"{r.photo_file} | batch {r.batch_number or '-'} | counted {hc.combined_count}"
-              f" (faces {hc.face_count}, persons {hc.body_count}) | expected "
+              f" (faces {hc.face_count}, persons {hc.body_count})"
+              + (f" | M {hc.gender_count('male')} F {hc.gender_count('female')} ? {hc.gender_count('unknown')}"
+                 if hc.has_gender else "") + " | expected "
               f"{expected if expected is not None else '?'} +/-{tol} | {r.checks['headcount'].status}")
     r.annotated = annotated_dir / f"{Path(r.photo_file).stem}_annotated.jpg"
     detector.annotate(img, hc, exclude, header, r.annotated)
@@ -721,7 +723,8 @@ def write_report(results: list[PhotoResult], batches: dict[str, Batch], cfg: dic
             "Latitude", "Longitude", "Distance to batch PIN (km)", "Stamp weekday", "Stamp date", "Stamp time",
             "Timezone", "EXIF present", "EXIF capture time", "EXIF vs stamp time (min)", "EXIF GPS present",
             "EXIF vs stamp GPS (m)", "EXIF camera", "EXIF software",
-            "Headcount (combined)", "Expected headcount", "Face count", "Person count", "Headcount confidence",
+            "Headcount (combined)", "Expected headcount", "Face count", "Person count",
+            "Male (estimate)", "Female (estimate)", "Gender unknown", "Headcount confidence",
             "Mean detection score", "Annotated image", "Processing time (s)"]
     for c in CHECK_NAMES:
         head += [f"{CHECK_LABELS[c]} check", f"{CHECK_LABELS[c]} reason"]
@@ -741,7 +744,9 @@ def write_report(results: list[PhotoResult], batches: dict[str, Batch], cfg: dic
                round(tdiff, 1) if tdiff is not None else None, "yes" if ex.has_gps else "no",
                round(gdist) if gdist is not None else None, ex.camera or None, ex.software or None,
                hc.combined_count if hc else None, expected, hc.face_count if hc else None,
-               hc.body_count if hc else None, r.headcount_confidence or None, hc.mean_score if hc else None,
+               hc.body_count if hc else None,
+               *([hc.gender_count(g) for g in ("male", "female", "unknown")] if hc and hc.has_gender else [None] * 3),
+               r.headcount_confidence or None, hc.mean_score if hc else None,
                r.annotated.name if r.annotated else None, r.seconds]
         for c in CHECK_NAMES:
             chk = r.checks.get(c)

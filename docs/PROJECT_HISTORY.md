@@ -1,7 +1,7 @@
 # Project history and status
 
 What has been built so far, the decisions behind it, measured results and open items.
-Up to date as of 17 Nov 2026. It contains counts and results only, never personal data.
+Up to date as of 20 Nov 2026. It contains counts and results only, never personal data.
 
 ## Timeline
 
@@ -11,6 +11,9 @@ Up to date as of 17 Nov 2026. It contains counts and results only, never persona
 | 3 Nov | `c7bf33f` | EXIF cross-check (FLAG only), persistent duplicate index, real-photo evaluation, "no stamp found" vs "stamp unreadable" |
 | 3 Nov | `b4b17f8` | People partly behind the stamp now count (only detections more than 60% inside the stamp area are dropped); reviewer comparison; tolerance ±3 |
 | 16 Nov | `fb0445f` | 4×4 tiles made the default; optional double-box fix (off); `--set` overrides; report link guard |
+| 20 Nov | (this branch) | Male/female split of the headcount, tested on the 21 real photos |
+| 20 Nov | `0aa4466` | Akshit: rule exception for a one-off Google Drive download helper for declaration forms (read-only, tokens in `.env`) |
+| 20 Nov | `1df0093` | CLAUDE.md: Krishna and Akshit can each commit, push, merge and change rules, keeping the other informed |
 | 16 Nov | `7aa989a` | Document reader: engine adapter (local + Sarvam, disabled), panchayat report checks, accuracy against a reference |
 
 ## Photo checker
@@ -79,6 +82,32 @@ the same way before switching anything on.
 - **Partly hidden people** are missed in deep classrooms.
 - **PIN directory not loaded:** `data/pincode_directory.csv` must be downloaded by hand from
   data.gov.in (see the README). Until then, the distance check is FLAG.
+
+### Male / female split (20 Nov)
+
+- **Model:** ViT trained on FairFace ([dima806/fairface_gender_image_detection](https://huggingface.co/dima806/fairface_gender_image_detection),
+  Apache-2.0; base model Apache-2.0). It is converted once to ONNX and runs locally.
+  Rejected: InsightFace (non-commercial) and models with no stated licence.
+- **What gets classified:** each counted person's face, or, with no face found, the head area at
+  the top of their body box (`head_from_body`).
+- **Unknown:** below `min_confidence` (0.70), the person is unknown, never guessed.
+- **Status:** information only, so no PASS/FLAG/FAIL of its own.
+- **Reference:** the Excel's male/female columns were counted from the photos themselves
+  (owner confirmed).
+
+| Against the Excel counts (±3), 21 photos | Faces only | With head area (default) |
+|---|---|---|
+| Male and female both within | 3/21 | 10/21 |
+| Male within | 5/21 | 11/21 |
+| Female within | 13/21 | 18/21 |
+| Unknown | 25% | 9% |
+
+- **Remaining male shortfall:**
+  - The total count is 45 people short (759 vs 804), mostly back-row boys.
+  - Of the people it labels, 52% are male against the Excel's 56%.
+- **Sample photos:** 10 M / 13 F against a hand count of 9 boys / 14 girls, and 17 M / 13 F / 3
+  unknown against 17 boys / 14 women and girls.
+- **Speed:** about 26 s per photo including the split.
 
 ## Document reader
 

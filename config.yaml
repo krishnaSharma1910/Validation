@@ -119,6 +119,20 @@ checks:
     # dropped as a duplicate. Off by default.
     drop_nested_boxes: false
     nested_box_overlap: 0.7
+    # Male / female split of the counted people, from each person's face crop
+    # (ViT trained on FairFace, Apache-2.0). An appearance-based estimate: people
+    # without a usable face, or below min_confidence, are "unknown", never guessed.
+    gender:
+      enabled: true
+      model: gender_vit/gender_vit.onnx
+      labels: [female, male]   # model output order
+      min_confidence: 0.70     # lower = "unknown"
+      min_face_px: 20          # faces smaller than this (pixels) are too small to judge
+      face_margin: 0.4         # crop = face + this share of its size on each side
+      # People counted from a body box with no face found: classify the head area at the
+      # top of the box instead of leaving them unknown (low-confidence answers stay unknown).
+      head_from_body: true
+      head_box_frac: 0.5       # head square = this share of the body box's smaller side
     # Stamp area: detections whose box lies more than this share inside the stamp
     # (or map thumbnail) are ignored; people partly behind the stamp still count.
     exclude_overlap: 0.6

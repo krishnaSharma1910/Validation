@@ -80,14 +80,16 @@ How a change happens:
 | Path | What |
 |---|---|
 | `check_photos.py` | Photo checker CLI: stamp OCR + all photo checks + Excel report |
-| `headcount.py` | YuNet faces + YOLOX-L persons (full image + N×N tiles), matching, stamp-area filter, annotation |
+| `headcount.py` | YuNet faces + YOLOX-L persons (full image + N×N tiles), matching, stamp-area filter, male/female split, annotation |
 | `dup_index.py` | Persistent SQLite duplicate index (sha, perceptual hash, ORB features, FLANN-LSH, RANSAC) |
 | `exif_data.py` | EXIF reader for the EXIF cross-check |
 | `pin_directory.py` | India Post PIN directory (local CSV) and distance |
 | `evaluate_headcount.py` | Headcount accuracy harness, reviewer CSV merge, a/b/c comparison, `--set` overrides |
+| `evaluate_gender.py` | Male/female split accuracy against an Excel's male/female columns; review CSV with `verified_male/female` |
 | `doc_extract.py` | Document engine adapter: `local` (RapidOCR + table rebuild) and `sarvam` (disabled) |
 | `check_documents.py` | Document checks, Excel report, `--reference` accuracy |
-| `download_models.py` | Downloads the two headcount models into `models/` (checksums verified) |
+| `download_models.py` | Downloads the headcount and gender models into `models/` (checksums verified) |
+| `export_gender_model.py` | One-time ONNX conversion of the gender model (run in a throwaway env with PyTorch) |
 | `config.yaml` | Every path, threshold and status |
 | `tests/` | Synthetic test-set builder and duplicate benchmark |
 | `ground_truth.csv` | Hand counts for the two sample photos (no personal data) |

@@ -7,6 +7,10 @@
 
 Detection runs on the whole photo; boxes lying mostly inside the stamp or map
 thumbnail are then ignored, so people partly behind the stamp still count.
+
+Optional male/female split: each counted person whose face was found gets the
+face crop classified (ViT trained on FairFace, Apache-2.0). People without a
+usable face are "unknown", never guessed. Appearance-based estimate only.
 Model files live in models/ (see download_models.py).
 """
 
@@ -28,6 +32,10 @@ class Person:
     box: tuple[int, int, int, int]  # x, y, w, h
     source: str                     # "person+face", "person", "face only"
     score: float
+    face: tuple[int, int, int, int] | None = None  # the matched face box, if any
+    gender: str | None = None       # "male", "female", "unknown"; None when the split is off
+    gender_score: float | None = None
+    gender_reason: str | None = None  # why "unknown": no face / face too small / low confidence
 
 
 @dataclass
@@ -50,6 +58,13 @@ class HeadcountResult:
     def combined_count(self) -> int:
         return len(self.people)
 
+    def gender_count(self, gender: str) -> int:
+        return sum(p.gender == gender for p in self.people)
+
+    @property
+    def has_gender(self) -> bool:
+        return any(p.gender for p in self.people)
+
     @property
     def mean_score(self) -> float | None:
         scores = [f[4] for f in self.faces] + [b[4] for b in self.bodies]
@@ -57,6 +72,65 @@ class HeadcountResult:
 
 
 Rect = tuple[int, int, int, int]  # x0, y0, x1, y1
+
+
+class GenderClassifier:
+    """Male / female from a face crop. Below `min_confidence`, or on a face too
+    small to judge, the answer is "unknown"."""
+
+    def __init__(self, cfg: dict, models_dir: Path):
+        path = models_dir / cfg["model"]
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing {path.name} in {models_dir}. Run: python download_models.py, then python export_gender_model.py")
+        self.cfg = cfg
+        self.net = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        self.labels = cfg["labels"]  # model output order
+
+    def _crop(self, rgb: np.ndarray, face: tuple) -> np.ndarray:
+        """Square crop around the face with a margin (hair and chin help), 224x224, scaled to [-1, 1]."""
+        x, y, w, h = face
+        side = max(w, h) * (1 + 2 * self.cfg["face_margin"])
+        cx, cy = x + w / 2, y + h / 2
+        H, W = rgb.shape[:2]
+        x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+        x1, y1 = int(min(W, cx + side / 2)), int(min(H, cy + side / 2))
+        crop = cv2.resize(rgb[y0:y1, x0:x1], (224, 224), interpolation=cv2.INTER_CUBIC)
+        return (crop.astype(np.float32) / 255 - 0.5) / 0.5
+
+    def _head(self, p: Person) -> tuple | None:
+        """Where the head should be in a body box with no face found: top centre, a square
+        `head_box_frac` of the box's smaller side. Used only with head_from_body on."""
+        if p.face or p.source != "person" or not self.cfg.get("head_from_body"):
+            return None
+        x, y, w, h = p.box
+        side = int(self.cfg["head_box_frac"] * min(w, h))
+        return (int(x + w / 2 - side / 2), y, side, side) if side >= self.cfg["min_face_px"] else None
+
+    def classify(self, rgb: np.ndarray, people: list[Person]) -> None:
+        crops = {}
+        for p in people:
+            p.gender, p.gender_score = "unknown", None
+            box = p.face or self._head(p)
+            if box is None:
+                p.gender_reason = "no face"
+            elif min(box[2], box[3]) < self.cfg["min_face_px"]:
+                p.gender_reason = "face too small"
+            else:
+                p.gender_reason, crops[id(p)] = None, box
+        todo = [p for p in people if id(p) in crops]
+        for i in range(0, len(todo), 16):
+            batch = todo[i:i + 16]
+            x = np.stack([self._crop(rgb, crops[id(p)]) for p in batch]).transpose(0, 3, 1, 2)
+            logits = self.net.run(None, {self.net.get_inputs()[0].name: x})[0]
+            e = np.exp(logits - logits.max(1, keepdims=True))
+            prob = e / e.sum(1, keepdims=True)
+            for p, pr in zip(batch, prob):
+                k = int(pr.argmax())
+                p.gender_score = round(float(pr[k]), 3)
+                if pr[k] >= self.cfg["min_confidence"]:
+                    p.gender = self.labels[k]
+                else:
+                    p.gender_reason = "low confidence"
 
 
 class HeadcountDetector:
@@ -78,6 +152,8 @@ class HeadcountDetector:
             grids.append(np.stack((xv, yv), 2).reshape(-1, 2))
             strides.append(np.full((n * n, 1), s))
         self.grid, self.stride = np.concatenate(grids), np.concatenate(strides)
+        g = self.cfg.get("gender") or {}
+        self.gender = GenderClassifier(g, models_dir) if g.get("enabled") else None
 
     # ------------------------------------------------------------ stamp area
 
@@ -191,7 +267,8 @@ class HeadcountDetector:
             face_done.add(fi)
             body_done.add(bi)
             people[bi].source = "person+face"
-        people += [Person(f[:4], "face only", f[4]) for fi, f in enumerate(faces) if fi not in face_done]
+            people[bi].face = tuple(faces[fi][:4])
+        people += [Person(f[:4], "face only", f[4], face=tuple(f[:4])) for fi, f in enumerate(faces) if fi not in face_done]
         people.sort(key=lambda p: (p.box[1] // 80, p.box[0]))  # number roughly row by row
         return people
 
@@ -222,6 +299,8 @@ class HeadcountDetector:
         people, nested = self.combine(faces, bodies), []
         if self.cfg.get("drop_nested_boxes"):
             people, nested = self.drop_nested(people, self.cfg["nested_box_overlap"])
+        if self.gender:
+            self.gender.classify(np.array(img), people)
         return HeadcountResult(faces, bodies, people, ignored, nested)
 
     @classmethod
@@ -268,7 +347,7 @@ class HeadcountDetector:
             x, y, bw, bh = p.box
             c = colours[p.source]
             cv2.rectangle(vis, (x, y), (x + bw, y + bh), c, thick)
-            label = str(n)
+            label = str(n) + {"male": " M", "female": " F", "unknown": " ?"}.get(p.gender, "")
             fs = 0.7 * scale
             (tw, tht), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, fs, thick)
             cv2.rectangle(vis, (x, y), (x + tw + 6, y + tht + 8), c, -1)
@@ -278,7 +357,8 @@ class HeadcountDetector:
         bar = np.full((bar_h, w, 3), 32, np.uint8)
         cv2.putText(bar, header, (10, int(28 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.75 * scale, (255, 255, 255), thick)
         cv2.putText(bar, "green = person+face   orange = person only   magenta = face only   cyan = face   "
-                         "grey = ignored (in stamp area)   thin orange 'dup' = dropped duplicate",
+                         "grey = ignored (in stamp area)   thin orange 'dup' = dropped duplicate"
+                         + ("   M / F / ? = male / female / unknown (estimate)" if res.has_gender else ""),
                     (10, int(58 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, (200, 200, 200), 1)
         vis = np.vstack([bar, vis])
 
