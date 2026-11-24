@@ -5,6 +5,11 @@
 cd "${CLAUDE_PROJECT_DIR:-.}" 2>/dev/null || exit 0
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
+# Turn on the shared commit/push checks (.githooks: no data in commits, pull before commit/push)
+if [ -f .githooks/guard.sh ] && [ "$(git config --get core.hooksPath)" != ".githooks" ]; then
+  git config core.hooksPath .githooks && echo "Enabled the shared git checks (.githooks) for this copy."
+fi
+
 t=""; command -v timeout >/dev/null 2>&1 && t="timeout 20"   # macOS has no timeout by default
 if ! $t git fetch --prune --quiet origin 2>/dev/null; then
   echo "Git sync check: could not reach GitHub (offline?). Run 'git fetch' before committing."

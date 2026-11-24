@@ -123,7 +123,24 @@ git config user.email "<your email>"
 git config pull.rebase true                    # pulling replays your work on top; no merge bubbles
 git config fetch.prune true                    # forget branches deleted on GitHub
 git config rebase.autoStash true               # pulling works even with uncommitted changes
+git config core.hooksPath .githooks            # shared commit/push checks (the SessionStart hook also sets this)
 ```
+
+### Automatic checks on every commit and push (`.githooks/`)
+
+These run for both maintainers and block the commit or push when they fail:
+
+- **No data in commits:** any staged file in a data folder (`real data/`, `samples/`, `reports/`,
+  `work/`, `data/`, `index/`, `models/`, ...), any image, PDF, spreadsheet, CSV, ZIP, database
+  or model file (only `ground_truth.csv` is allowed), or `.env`.
+- **No personal details in added lines:** phone-number-like 10-digit numbers, GPS
+  latitude/longitude, or API keys.
+- **Pull first:** if `origin/master` (or your branch on GitHub) has commits you don't have, the
+  commit or push stops and lists them. Run `git pull --rebase origin master`, re-run what you
+  changed, then try again.
+
+Never bypass them with `--no-verify`. If one blocks wrongly (e.g. a harmless number that looks
+like a phone number), tell the user and change the code or the check, don't skip it.
 
 `.gitattributes` keeps line endings the same on Windows and Mac/Linux, so diffs show only real
 changes.
