@@ -628,6 +628,7 @@ class HeaderAndWorkbookTests(unittest.TestCase):
             dd.write_rows_csv([st], out)
             with open(out, encoding="utf-8") as fh:
                 rows = list(csv.reader(fh))
+            self.assertTrue(rows[1][1].endswith("u.xlsx"))           # workbook path recorded
             self.assertEqual(rows[0], ["workbook", "file", "sheet", "column", "header_row",
                                        "row", "file_id"])
             self.assertEqual(len(rows), 5)

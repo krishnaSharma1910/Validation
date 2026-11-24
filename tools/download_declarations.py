@@ -185,7 +185,7 @@ class WorkbookStats:
     row_counts: dict = field(default_factory=dict)  # ID -> rows that link to it
     rows: dict = field(default_factory=dict)        # ID -> Excel row numbers
     kinds: dict = field(default_factory=dict)       # ID -> file / document / ...
-    file: str = ""                                  # workbook file name
+    file: str = ""                                  # workbook path (relative to the repo when inside it)
     sheet: str = ""
     column: str = ""
     header_row: int = 1
@@ -217,7 +217,11 @@ def collect_workbook(path: Path, name: str, sheet: str, column: str, header,
         raise SystemExit(f"{name}: column {column} row {header_row} is not "
                          f"'{accepted[0]}'. Check config.yaml (declarations).")
 
-    st = WorkbookStats(name, file=path.name, sheet=sheet, column=column, header_row=header_row)
+    try:
+        book = path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        book = str(path.resolve())                  # outside the repo: full path (gitignored CSV)
+    st = WorkbookStats(name, file=book, sheet=sheet, column=column, header_row=header_row)
     for (cell,) in ws.iter_rows(min_row=header_row + 1, min_col=col, max_col=col):
         value = cell.value
         target = cell.hyperlink.target if cell.hyperlink is not None else None
@@ -1179,9 +1183,10 @@ def main(argv=None) -> int:
                     for e in entries) else 2
 
 
-def run() -> int:
+def run_main(argv=None) -> int:
+    """main() that never echoes an unexpected error (used by the CLI and the pipeline)."""
     try:
-        return main()
+        return main(argv)
     except SystemExit:
         raise
     except Exception as exc:                     # never echo the message: it may hold an ID/URL
@@ -1191,4 +1196,4 @@ def run() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(run_main())

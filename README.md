@@ -418,6 +418,120 @@ page, serial, month, ip_name, name, phone, scheme, date, verified, notes. It pri
 of cells exactly right per column, and the kinds of errors. The details go to
 `work\documents\<name>_accuracy_detail.csv`.
 
+## Declaration forms (partner workbooks)
+
+Partner workbooks (CINI, SWASTI and others) have a **Declaration** column linking each
+beneficiary row to a Google Drive file: a scanned list of beneficiaries, or a letter. The
+pipeline downloads every linked file once, reads it with local RapidOCR, and checks that each
+Excel row's person is on the form linked to it.
+
+```powershell
+# everything in one go (known workbooks in config.yaml; public files, no login)
+python tools\run_declaration_pipeline.py
+python tools\run_declaration_pipeline.py --limit 5                 # first 5 forms only
+python tools\run_declaration_pipeline.py --workbook "real data"    # every workbook in a folder
+python tools\run_declaration_pipeline.py --clean                   # delete forms + OCR cache afterwards
+
+# or step by step
+python tools\download_declarations.py --dry-run          # count links, no network
+python tools\download_declarations.py --no-login --limit 3
+python check_declarations.py --limit 3
+```
+
+**Workbooks.** Put them in `real data\` (gitignored). The Declaration column is found by its
+header text (`declarations.header_names`) on whichever sheet has it. If it's missing, or on more
+than one sheet, the run stops and names the file. Add the workbook to `declarations.workbooks`
+with its `sheet:` (CINI and SWASTI both have a `WS` copy sheet, so their sheet is set).
+Expected link counts are optional: CINI 22, SWASTI 51, total 73 are kept as a self-test. A count
+mismatch stops before any network request (`--yes` overrides).
+
+**Download** (`tools\download_declarations.py`, the declaration exceptions in CLAUDE.md).
+
+- `--no-login`: plain HTTPS, only to `declarations.allowed_hosts`. It sends no cookies or
+  credentials and never reads `.env`. Redirects are checked one by one.
+- The default mode signs in with your own read-only Google login. The client ID, secret and
+  token live in `.env`.
+- Files go to `samples\declarations\<fileID>.<ext>`. Each file is downloaded once, even if many
+  rows or workbooks link to it. Re-runs skip files already on disk.
+
+Statuses:
+
+| Status | Meaning |
+|---|---|
+| downloaded | a real PDF or image (checked by its first bytes) |
+| dead_link | 404 / 410 |
+| no_access | sign-in page, 401/403 or "request access": not followed |
+| unsupported_type | not a PDF or image |
+| too_large | over `max_file_mb` |
+| failed | anything unexpected (details only in `work\declaration_errors.log`) |
+| blocked | Google quota or "unusual traffic" page: **the run stops**, nothing is worked around |
+
+**Check** (`check_declarations.py`). For each form:
+
+1. Pages are loaded, upscaled if small, and turned upright. Sideways or badly read pages are
+   tried at 90/180/270°.
+2. Each page is read with RapidOCR.
+3. The table is rebuilt: header words give the columns (`declaration_check.form_columns`), and
+   vertical position gives the rows.
+4. The form is classified as a beneficiary **list** or a **letter**. Non-English or unreadable
+   forms are skipped and listed in the report.
+
+OCR results are cached in `cache\declarations\`, so re-runs only redo matching.
+
+Each Excel row linked to the form is then looked for in it:
+
+- **Name:** tolerant comparison. Titles are dropped and Kr/Md are expanded for comparison only.
+  Words glued onto the name, such as a father's name, are ignored.
+- **Phone:** the 10-digit mobile number is used as a second signal.
+- **Then:** scheme and DOB are compared.
+
+| Match status | Result |
+|---|---|
+| Found | PASS (FLAG if phone, scheme or DOB differ) |
+| Similar name | FLAG |
+| Weak match (short name), when only one name word matched | FLAG |
+| Found by phone only | FLAG |
+| Found in text, not in a table row | FLAG |
+| Found in a different file | FLAG |
+| Not found / Dead link | FAIL, shown as **FLAG** until accuracy is measured (`declaration_check.measured`) |
+| No access / Letter only / Skipped / Not checked | FLAG |
+
+Letters are also checked for:
+
+- their date
+- the declared count against the number of linked Excel rows
+- a signature block. OCR can't see a signature, so a missing block is a FLAG to check by eye.
+
+Nothing is auto-corrected. Every value is shown exactly as read.
+
+**Report** `reports\declarations\declarations_<time>.xlsx` (gitignored: names, phones and DOBs).
+Sheets:
+
+- **Summary**
+- **Rows:** one per Excel row. It shows the Excel values next to the form values as read, the
+  name similarity, *matched by phone* and *matched by name only*, and the reasons.
+- **Needs human check**
+- **Forms:** type, pages, rotation, columns found, rows read against rows linked, and letter
+  fields.
+- **Form rows (as read)**
+- **Skipped non-English:** file names only.
+- **Dead links**
+
+The console shows counts only.
+
+**Accuracy.** Pick 3 to 5 forms and make a blank reference sheet:
+`python evaluate_declarations.py --make-template --report <report> --forms 1 3 5`. Values are
+left blank on purpose, so the reviewer isn't led by the OCR. The reviewer then fills in
+`work\declaration_reference.csv`:
+
+- each value as it appears on the form
+- `handwritten` yes/no
+- `?` for anything illegible
+
+Then run `python evaluate_declarations.py --report <report>`. It gives per-field accuracy for
+name, scheme, DOB and phone, split by printed and handwritten. Thresholds are not tuned to the
+result.
+
 ## Speed
 
 Measured on this laptop (12 CPU threads, no GPU):

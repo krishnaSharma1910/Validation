@@ -15,7 +15,7 @@ Up to date as of 20 Nov 2026. It contains counts and results only, never persona
 | 20 Nov | `0aa4466` | Akshit: rule exception for a one-off Google Drive download helper for declaration forms (read-only, tokens in `.env`) |
 | 20 Nov | `1df0093` | CLAUDE.md: Krishna and Akshit can each commit, push, merge and change rules, keeping the other informed |
 | 16 Nov | `7aa989a` | Document reader: engine adapter (local + Sarvam, disabled), panchayat report checks, accuracy against a reference |
-| 24 Nov | (this PR) | Akshit: rule exception for downloading the same declaration forms without a login when they are shared as "anyone with the link" (no cookies or tokens, Drive hosts only, `no_access` files left alone) |
+| 24 Nov | `4e6c34d` | Akshit: rule exception for downloading the same declaration forms without a login when they are shared as "anyone with the link" (no cookies or tokens, Drive hosts only, `no_access` files left alone) |
 
 ## Photo checker
 
@@ -207,6 +207,71 @@ Tighter face crops and a mirrored second look were also tried; neither helped.
 - **Speed:** about 20 s for 2 pages.
 - **Gotcha:** saving the reference CSV in Excel reformats the dates. Edit it as text, or import
   it with the date column set to Text.
+
+## Declaration forms (24 Nov)
+
+Partner workbooks link each beneficiary row to a "declaration" file on Google Drive.
+`tools/run_declaration_pipeline.py` downloads them (no login, public links only; see the CLAUDE.md
+exception) and `check_declarations.py` reads them with local RapidOCR and matches the rows.
+
+### First full run: CINI + SWASTI (counts only)
+
+**Download.** 73 unique files linked from 6,806 Excel rows.
+
+- 71 were downloaded: 62 PDF and 9 JPG.
+- 2 are dead links (forms #9 and #22).
+- Nothing was blocked and nothing needed a login.
+
+**Forms.**
+
+| Type | Forms | Excel rows |
+|---|---|---|
+| Printed lists | 30 | 3,722 |
+| Letter | 1 | 68 |
+| Skipped: unreadable to RapidOCR | 40 | 2,966 |
+| Dead link | 2 | 50 |
+
+The 40 skipped forms are all SWASTI single-page forms. Each gave fewer than about 300 characters
+per page at a mean OCR score of about 0.75, so they are probably handwritten or in another script.
+
+Four big SWASTI lists (forms 25–28, 14–52 pages) have header cells that OCR merges together. These
+are matched line by line, so scheme can't be compared on them.
+
+**Matching (6,806 rows).** 776 PASS, 6,030 FLAG, 0 FAIL. FAIL is off until accuracy is measured.
+
+| Status | Rows |
+|---|---|
+| Found | 993 |
+| Similar name | 363 |
+| Weak match (only one name word) | 2,054 |
+| Found by phone only | 7 |
+| Found in a different file | 14 |
+| Not found | 289 |
+
+- Most weak matches are Excel rows whose name is a single word.
+- Of the found rows, 699 also match on phone.
+
+**Why found rows are still flagged.**
+
+- Mostly the scheme. On several forms the scheme column is misread or empty. On some it holds a
+  different scheme.
+- No form has a DOB column, so DOB is never compared.
+
+**Possible real findings (need a human check).**
+
+- **Forms #1, #2, #5, #6, #18–#20 (CINI):** most linked people are not on the form. OCR read the
+  phone numbers on these forms cleanly, but almost none match the Excel phones.
+- **Form #56 (SWASTI):** a letter linked to 68 rows.
+
+**What changed during the run.**
+
+- Scheme comparison is word-based: Excel "e-sharam" vs form "E-Shram" counts as the same.
+- A mostly empty column is treated as not on the form.
+- Misread header labels are corrected using phone-matched rows as anchors. Values are never changed.
+- OCR is cached. The first run took 56 min on this laptop; a re-run from the cache takes about 3.5 min.
+
+Accuracy is **not measured yet**. Phase 4 is next: hand-check 3–5 forms with
+`evaluate_declarations.py`.
 
 ## Open items / next steps
 

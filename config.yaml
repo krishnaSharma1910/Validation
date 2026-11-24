@@ -244,3 +244,95 @@ declarations:
   max_file_mb: 100         # larger files are not downloaded (status too_large, listed by index)
   request_delay_s: 0.5     # pause between files
   max_retries: 5           # attempts per file for network errors and HTTP 429/5xx
+
+declaration_check:
+  # check_declarations.py: OCR each downloaded declaration form (local RapidOCR) and
+  # match the Excel rows linked to it. Nothing is auto-corrected: values are shown as
+  # read. Accuracy is NOT measured yet, so every outcome that would be a FAIL is a
+  # FLAG until `measured: true` (set only after the Phase 4 accuracy check).
+  measured: false
+  reports_dir: reports/declarations         # gitignored; Excel report
+  cache_dir: cache/declarations             # gitignored; OCR results per file (re-runs skip OCR)
+  ocr:
+    render_dpi: 300                # PDF pages that aren't a single photo
+    min_confidence: 0.5            # ignore OCR fragments below this score
+    column_tolerance: 0.5          # text may start this many text-heights left of its column header
+    slope_strip_rows: 12           # straightening strip height (text-heights)
+    upscale_below_px: 1200         # pages whose short side is smaller are enlarged 2x before OCR
+    try_rotation_below_conf: 0.80  # if the page's mean OCR score is lower, also try 90/180/270
+  language:
+    # Non-English pages are skipped (file names listed in the report). A PDF text layer
+    # with this share of Indic letters is non-English; for scanned pages, OCR that is both
+    # low-confidence and mostly non-letters is treated as "non-English or unreadable".
+    max_indic_share: 0.3
+    min_mean_confidence: 0.60
+    min_letter_share: 0.35
+    # A page that yields fewer characters than this, at a mean OCR score below
+    # low_text_max_confidence, is mostly unreadable to RapidOCR (handwritten or another script).
+    min_chars_per_page: 300
+    low_text_max_confidence: 0.85
+  # Excel columns used for matching, found by header text (first match wins).
+  excel_fields:
+    name: [Beneficiaries Name, Beneficiary Name, Name of Beneficiary, Name]
+    scheme: [Scheme/Service Name, Scheme Name, Service Name]
+    dob: [DOB, Date of Birth]
+    phone: [Mobile Number, Mobile No, Contact Number, Phone]
+  # Table columns on the forms, found by their header words (matched loosely; OCR misspells).
+  # The other_* columns stop neighbouring text being glued onto a name or phone.
+  form_columns:
+    sr: {header: [sr no, s no, sl no, s.no, sr., sno, serial no]}
+    name: {header: [name, beneficiary name, beneficiaries name, name of beneficiary, name of the beneficiary, beneficiary's name, applicant name, citizen name]}
+    guardian: {header: [father name, father's name, guardian name, parents/ guardian name, husband name, father/husband name, parent name]}
+    dob: {header: [dob, date of birth, d.o.b]}
+    age: {header: [age]}
+    gender: {header: [gender, sex]}
+    phone: {header: [contact, contact no, contact number, mobile, mobile no, mobile number, phone, phone no]}
+    scheme: {header: [scheme, scheme name, service, service name, scheme/service, scheme/service name, scheme / service name, name of scheme], multiline: true}
+    other_address: {header: [address, village, ward, ward/village, panchayat, panchayat name, block, block name, district, pin, pincode], multiline: true}
+    other_id: {header: [aadhaar, aadhar, aadhaar no, case id, id, application no]}
+    other_category: {header: [category, social category, caste]}
+    other_date: {header: [date, date of activity, applied date, docket date, submitted date]}
+    other_status: {header: [status, remarks, remark]}
+    other_sign: {header: [signature, sign, thumb, signature/thumb]}
+  min_cells_per_row: 2
+  # Letters (no beneficiary table): a page is a list when its header row is found.
+  letter:
+    # With no table header, a form with at least max_lines text lines or max_phone_lines
+    # lines holding a phone number is matched line by line instead of called a letter.
+    max_lines: 40
+    max_phone_lines: 3
+    signature_words: [signature, signed, sincerely, faithfully, authorised signatory, authorized signatory, yours]
+    count_pattern: '(\d{1,5})\s*(?:no\.?s?\.?\s*)?(?:of\s+)?(?:beneficiar|person|people|individual|citizen|candidate|applicant|households?)'
+  matching:
+    # Names are compared after lower-casing, dropping titles and punctuation, and
+    # expanding the abbreviations below. Only for comparison: the report shows names as read.
+    titles: [mr, mrs, ms, smt, shri, sri, km, kumari, miss, dr, late]
+    abbreviations: {kr: kumar, md: mohammad, mohd: mohammad, mohd.: mohammad}
+    word_prefilter: 0.6            # speed: only rows with a word this similar to a name word are compared
+    name_pass: 0.90                # similarity at or above: name found
+    name_similar: 0.75             # at or above (and below name_pass): "Similar name", FLAG
+    name_with_phone: 0.60          # phone matches exactly and name at least this similar: found
+    short_name_tokens: 1           # a match on only this many name words is weak evidence (FLAG)
+    scheme_pass: 0.80              # scheme similarity at or above: PASS, else FLAG
+    min_column_fill: 0.3           # a form column filled in fewer rows than this is "not on form"
+    # Misread headers: phone-matched rows decide which column holds names / schemes.
+    remap_min_anchors: 5           # at least this many rows matched by exact phone
+    remap_min_score: 0.75          # the other column's mean similarity must reach this
+    remap_margin: 0.25             # and beat the labelled column by this much
+    dob_formats: ['%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y', '%Y-%m-%d', '%d/%m/%y', '%d-%m-%y', '%d.%m.%y', '%d %b %Y', '%d %B %Y', '%d-%b-%Y', '%d-%b-%y']
+    dob_min_year: 1900
+  # Result for each match status (PASS/FLAG/FAIL). With measured: false, FAIL becomes FLAG.
+  status_result:
+    Found: PASS
+    Similar name: FLAG
+    Weak match (short name): FLAG
+    Found by phone only: FLAG
+    Found in text, not in a table row: FLAG
+    Found in a different file: FLAG
+    Not found: FAIL
+    Dead link: FAIL
+    No access: FLAG
+    Not downloaded: FLAG
+    Letter only: FLAG
+    Skipped (non-English or unreadable): FLAG
+    Not checked: FLAG

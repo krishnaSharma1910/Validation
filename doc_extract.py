@@ -181,6 +181,12 @@ class LocalEngine:
         return lefts
 
     def extract(self, path: Path, schema: dict) -> Extraction:
+        pages = load_pages(path, self.cfg["render_dpi"])
+        return self.rebuild([self._pieces(img) for img in pages], schema)
+
+    def rebuild(self, page_pieces: list[list[_Piece]], schema: dict) -> Extraction:
+        """The table and single fields from each page's OCR pieces (already
+        straightened by _pieces). Split from extract() so callers can cache OCR."""
         columns = schema["table"]["columns"]
         multiline = {c for c, s in columns.items() if s.get("multiline")}
         min_cells = schema["table"].get("min_cells_per_row", 3)
@@ -188,10 +194,8 @@ class LocalEngine:
         rows: list[dict[str, Cell]] = []
         outside: list[tuple[int, _Piece]] = []  # text not in the table: searched for the single fields
         notes: list[str] = []
-        pages = load_pages(path, self.cfg["render_dpi"])
         lefts = None
-        for pno, img in enumerate(pages, start=1):
-            pieces = self._pieces(img)
+        for pno, pieces in enumerate(page_pieces, start=1):
             if not pieces:
                 notes.append(f"page {pno}: no text found")
                 continue
@@ -270,7 +274,7 @@ class LocalEngine:
                 if m:
                     fields[name] = Cell(m.group(1).strip(), p.score, pno)
                     break
-        return Extraction(self.name, len(pages), fields, rows, notes)
+        return Extraction(self.name, len(page_pieces), fields, rows, notes)
 
 
 # ---------------------------------------------------------------- sarvam engine

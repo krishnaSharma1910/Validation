@@ -99,6 +99,10 @@ How a change happens:
 | `evaluate_gender.py` | Male/female split accuracy against an Excel's male/female columns; review CSV with `verified_male/female` |
 | `doc_extract.py` | Document engine adapter: `local` (RapidOCR + table rebuild) and `sarvam` (disabled) |
 | `check_documents.py` | Document checks, Excel report, `--reference` accuracy |
+| `tools/download_declarations.py` | Downloads the declaration forms linked in partner workbooks (login or `--no-login`); finds the Declaration column by header |
+| `check_declarations.py` | Declaration forms: OCR (cached, auto-rotated), list/letter, matches each linked Excel row (name + phone, then scheme, DOB); Excel report |
+| `tools/run_declaration_pipeline.py` | One command: download → check → report (`--limit`, `--clean`) |
+| `evaluate_declarations.py` | Declaration reader accuracy against a hand-checked CSV (printed vs handwritten) |
 | `download_models.py` | Downloads the headcount and gender models into `models/` (checksums verified) |
 | `export_gender_model.py` | One-time ONNX conversion of the gender model (run in a throwaway env with PyTorch) |
 | `config.yaml` | Every path, threshold and status |
