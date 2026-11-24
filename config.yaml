@@ -213,28 +213,34 @@ documents:
       period_if_missing: null            # e.g. "May to August" when no period is printed
 
 declarations:
-  # One-off helper tools/download_declarations.py (the declaration-forms exception in
-  # CLAUDE.md). Downloads only the Google Drive files linked in these columns, with the
-  # maintainer's own read-only Google login. Secrets live only in .env.
+  # Helper tools/download_declarations.py (the two declaration-forms exceptions in
+  # CLAUDE.md). Downloads only the Google Drive files linked in the Declaration column,
+  # either with the maintainer's own read-only Google login (secrets only in .env) or,
+  # with --no-login, by plain HTTPS for files shared as "anyone with the link".
+  # The Declaration column is found by its header text on whichever sheet has it.
+  # Exactly one cell in the first header_search_rows rows of the whole workbook must
+  # match (case and spacing ignored), or the run stops and names the file.
+  header_names: [Declaration, Declaration Form, Declaration Link, Declaration Form Link]
+  header_search_rows: 5
+  # Known workbooks: used when no --workbook is given, and as a self-test of the link
+  # counting. Expected counts are optional; other workbooks need no entry here.
   workbooks:
     - name: CINI
       file: real data/CINI _ E-Gov consolidated data - till Aug26.xlsx
-      sheet: E-Gov data
-      column: AC
-      header: Declaration          # header text checked before reading (row 1)
+      sheet: E-Gov data            # optional; needed here because sheet WS also has a
+                                   # Declaration column (a copy linking the same 22 files)
       expected_files: 22           # unique Drive files (values + hyperlinks)
     - name: SWASTI
       file: real data/SWASTI E-governance data & DL Formats_FY26-27.xlsx
-      sheet: E-Governance_May-Aug
-      column: AB
-      header: Declaration
+      sheet: E-Governance_May-Aug  # sheet WS is again a copy linking the same 51 files
       expected_files: 51
-  header_row: 1
-  expected_total: 73
+  expected_total: 73               # checked only when exactly the known workbooks run
   output_dir: samples/declarations   # gitignored; files saved as <fileID>.<ext>
   mapping_csv: work/declaration_files.csv   # gitignored; index, workbook, rows, file ID, file, status
+  rows_csv: work/declaration_rows.csv       # gitignored; which Excel row links to which file
   error_log: work/declaration_errors.log    # gitignored; full error text stays here, never on screen
-  allowed_hosts: [drive.google.com, docs.google.com]   # links on any other host are ignored
+  # Links on any other host are ignored; --no-login contacts only these hosts.
+  allowed_hosts: [drive.google.com, docs.google.com, drive.usercontent.google.com]
   max_file_mb: 100         # larger files are not downloaded (status too_large, listed by index)
   request_delay_s: 0.5     # pause between files
   max_retries: 5           # attempts per file for network errors and HTTP 429/5xx

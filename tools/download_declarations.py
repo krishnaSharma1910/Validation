@@ -1,33 +1,46 @@
 """Download the declaration forms linked in the partner workbooks (one-off helper).
 
-This is the "Exception: declaration forms" in CLAUDE.md. It is separate from the
-checkers, which never download anything.
+This is the "Exception: declaration forms" (login) and "Exception: public
+declaration forms, no login" in CLAUDE.md. It is separate from the checkers,
+which never download anything.
 
 What it does:
-  1. Reads the Declaration column of each workbook in config.yaml (`declarations:`)
-     and collects the unique Google Drive file IDs from the cell value, the cell
-     hyperlink target and any =HYPERLINK(...) formula.
-  2. Signs in with YOUR OWN Google account (OAuth installed-app flow, scope
-     drive.readonly only) and downloads only those files, straight into
-     samples/declarations/<fileID>.<ext> (gitignored).
-  3. Writes work/declaration_files.csv (gitignored): index, workbook, row_count,
-     file_id, local_file, status.
+  1. Finds the Declaration column of each workbook by its header text (any sheet;
+     accepted names in config.yaml `declarations.header_names`) and collects the
+     unique Google Drive file IDs from the cell value, the cell hyperlink target and
+     any =HYPERLINK(...) formula.
+  2. Downloads only those files, straight into samples/declarations/<fileID>.<ext>
+     (gitignored), either
+       --no-login  plain HTTPS for files shared as "anyone with the link": no
+                   cookies, credentials or tokens; files behind a sign-in or access
+                   request are recorded as no_access and left alone; or
+       (default)   YOUR OWN Google account (OAuth installed-app flow, scope
+                   drive.readonly only).
+  3. Writes work/declaration_files.csv (index, workbook, row_count, file_id,
+     local_file, status) and work/declaration_rows.csv (workbook, file, sheet, row,
+     file_id): which Excel rows link to which file. Both gitignored.
 
 Safety:
   - The console shows counts, statuses and index numbers only, never names, links,
     IDs or secrets. Full error text goes only to work/declaration_errors.log.
-  - Client ID, secret and refresh token live only in .env (gitignored).
-  - Only Google OAuth and Drive API hosts are contacted; links on other hosts are
-    ignored. Nothing is sent to any AI service, browser agent or third party.
+  - Client ID, secret and refresh token live only in .env (gitignored); --no-login
+    never reads .env.
+  - Only the hosts in declarations.allowed_hosts (no-login) or Google OAuth and
+    Drive API hosts (login) are contacted. Nothing is sent to any AI service,
+    browser agent or third party.
+  - If Google answers with a quota or "unusual traffic" page the run stops
+    (status blocked). It is never worked around.
 
 Usage (from the repository root, with the venv):
-  python tools/download_declarations.py --dry-run        counts only, no sign-in, no network
-  python tools/download_declarations.py --limit 3        try 3 files first
-  python tools/download_declarations.py                  download the rest (existing files are skipped)
+  python tools/download_declarations.py --dry-run                  counts only, no network
+  python tools/download_declarations.py --no-login --limit 3       try 3 public files first
+  python tools/download_declarations.py --no-login                 the rest (existing files are skipped)
+  python tools/download_declarations.py --workbook "real data/X.xlsx" --no-login
+  python tools/download_declarations.py --workbook "real data" --no-login    every .xlsx in a folder
   python tools/download_declarations.py --from-zip a.zip b.zip --id-list work/declaration_ids.csv
                                                         offline fallback (see README)
 
-Real downloads need: pip install -r tools/requirements-declarations.txt
+Login downloads need: pip install -r tools/requirements-declarations.txt
 """
 
 from __future__ import annotations
@@ -67,6 +80,7 @@ URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 HYPERLINK_RE = re.compile(r'HYPERLINK\(\s*"([^"]+)"', re.IGNORECASE)
 FILE_PATH_RE = re.compile(
     r"^(?:/u/\d+)?/(?:file|document|spreadsheets|presentation|drawings)(?:/u/\d+)?/d/([^/?#]+)")
+KIND_RE = re.compile(r"^(?:/u/\d+)?/(file|document|spreadsheets|presentation|drawings)/")
 OPEN_PATH_RE = re.compile(r"^(?:/u/\d+)?/(?:open|uc)$")
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -103,6 +117,29 @@ class TooLarge(Exception):
 
 class AuthAbort(Exception):
     """Sign-in stopped working mid-run (401 / revoked token); stop the whole run."""
+
+
+class BlockedAbort(Exception):
+    """Google answered with a quota / unusual-traffic page; stop the whole run."""
+
+
+class PublicError(Exception):
+    """No-login download outcome other than a file. `kind` is one of retry,
+    dead_link, no_access, blocked, unsupported_type, failed. The message holds a
+    short reason (status code, host or page type), never a link or ID."""
+
+    def __init__(self, kind: str, reason: str):
+        super().__init__(reason)
+        self.kind = kind
+
+
+def link_kind(url: str) -> str:
+    """'document', 'presentation', 'drawings', 'spreadsheets' or 'file'."""
+    try:
+        m = KIND_RE.match(urlparse(url.strip()).path)
+    except ValueError:
+        return "file"
+    return m.group(1) if m else "file"
 
 
 # --------------------------------------------------------------------------- links
@@ -146,14 +183,21 @@ class WorkbookStats:
     rows_without_file_link: int = 0
     order: list = field(default_factory=list)       # unique IDs, first-seen order
     row_counts: dict = field(default_factory=dict)  # ID -> rows that link to it
+    rows: dict = field(default_factory=dict)        # ID -> Excel row numbers
+    kinds: dict = field(default_factory=dict)       # ID -> file / document / ...
+    file: str = ""                                  # workbook file name
+    sheet: str = ""
+    column: str = ""
+    header_row: int = 1
 
     @property
     def unique(self) -> int:
         return len(self.order)
 
 
-def collect_workbook(path: Path, name: str, sheet: str, column: str, header: str,
+def collect_workbook(path: Path, name: str, sheet: str, column: str, header,
                      header_row: int, allowed_hosts) -> WorkbookStats:
+    """`header`: the expected header text, or a list of accepted ones."""
     import openpyxl
     from openpyxl.utils import column_index_from_string
 
@@ -167,11 +211,13 @@ def collect_workbook(path: Path, name: str, sheet: str, column: str, header: str
     ws = wb[sheet]
     col = column_index_from_string(column)
     found = ws.cell(row=header_row, column=col).value
-    if not isinstance(found, str) or found.strip().lower() != header.strip().lower():
-        raise SystemExit(f"{name}: column {column} row {header_row} is not '{header}'. "
-                         "Check config.yaml (declarations.workbooks).")
+    accepted = [header] if isinstance(header, str) else list(header)
+    if not isinstance(found, str) or _norm_header(found) not in {_norm_header(h)
+                                                                 for h in accepted}:
+        raise SystemExit(f"{name}: column {column} row {header_row} is not "
+                         f"'{accepted[0]}'. Check config.yaml (declarations).")
 
-    st = WorkbookStats(name)
+    st = WorkbookStats(name, file=path.name, sheet=sheet, column=column, header_row=header_row)
     for (cell,) in ws.iter_rows(min_row=header_row + 1, min_col=col, max_col=col):
         value = cell.value
         target = cell.hyperlink.target if cell.hyperlink is not None else None
@@ -203,15 +249,63 @@ def collect_workbook(path: Path, name: str, sheet: str, column: str, header: str
                  "formula": st.from_formulas}[source].add(fid)
                 if fid not in row_ids:
                     row_ids.append(fid)
+                st.kinds.setdefault(fid, link_kind(url))
         if not row_ids:
             st.rows_without_file_link += 1
         for fid in row_ids:
             if fid not in st.row_counts:
                 st.order.append(fid)
                 st.row_counts[fid] = 0
+                st.rows[fid] = []
             st.row_counts[fid] += 1
+            st.rows[fid].append(cell.row)
     wb.close()
     return st
+
+
+def _norm_header(text) -> str:
+    return re.sub(r"[\s_:.\-]+", " ", str(text)).strip().lower()
+
+
+def find_declaration_column(path: Path, header_names, search_rows: int = 5,
+                            sheet: str | None = None) -> tuple[str, str, int]:
+    """(sheet, column letter, header row) of the one cell in the first `search_rows`
+    rows of any sheet (or only `sheet`, when given) whose text is one of
+    `header_names` (case and spacing ignored). Stops, naming the file, if there is
+    none or more than one."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+
+    if not path.is_file():
+        raise SystemExit(f"Workbook not found: {path.name}")
+    wanted = {_norm_header(h) for h in header_names}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wb = openpyxl.load_workbook(path, read_only=True)   # headers only: read-only is fine
+    hits = []
+    try:
+        if sheet is not None and sheet not in wb.sheetnames:
+            raise SystemExit(f"{path.name}: sheet '{sheet}' (set in config.yaml) not found")
+        for ws in wb.worksheets:
+            if sheet is not None and ws.title != sheet:
+                continue
+            for row in ws.iter_rows(min_row=1, max_row=search_rows):
+                for cell in row:
+                    v = cell.value
+                    if isinstance(v, str) and _norm_header(v) in wanted:
+                        hits.append((ws.title, get_column_letter(cell.column), cell.row))
+    finally:
+        wb.close()
+    if not hits:
+        raise SystemExit(f"{path.name}: no Declaration column found (accepted headers: "
+                         f"{', '.join(header_names)}). Add the header used to "
+                         "declarations.header_names in config.yaml, or check the file.")
+    if len(hits) > 1:
+        where = "; ".join(f"sheet '{s}' column {c}" for s, c, _ in hits)
+        raise SystemExit(f"{path.name}: Declaration header found more than once ({where}). "
+                         "Not guessing which one to use: add the workbook to "
+                         "declarations.workbooks in config.yaml with its `sheet:`.")
+    return hits[0]
 
 
 @dataclass
@@ -222,6 +316,7 @@ class Entry:
     row_count: int
     local_file: str = ""
     status: str = "pending"
+    kind: str = "file"
 
 
 def merge(stats: list[WorkbookStats]) -> list[Entry]:
@@ -230,7 +325,8 @@ def merge(stats: list[WorkbookStats]) -> list[Entry]:
         for fid in st.order:
             e = by_id.get(fid)
             if e is None:
-                e = by_id[fid] = Entry(len(by_id) + 1, fid, [], 0)
+                e = by_id[fid] = Entry(len(by_id) + 1, fid, [], 0,
+                                       kind=st.kinds.get(fid, "file"))
             if st.name not in e.workbooks:
                 e.workbooks.append(st.name)
             e.row_count += st.row_counts[fid]
@@ -275,12 +371,33 @@ def write_csv(entries: list[Entry], path: Path) -> None:
     os.replace(tmp, path)
 
 
+def write_rows_csv(stats: list[WorkbookStats], path: Path) -> None:
+    """Which Excel rows link to which file (the checker matches through this)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["workbook", "file", "sheet", "column", "header_row", "row", "file_id"])
+        for st in stats:
+            for fid in st.order:
+                for r in st.rows.get(fid, []):
+                    w.writerow([st.name, st.file, st.sheet, st.column, st.header_row, r, fid])
+    os.replace(tmp, path)
+
+
 # --------------------------------------------------------------------------- errors
 
 def classify(exc: BaseException) -> str:
-    """'retry', 'auth', 'no_access', 'not_found', 'too_large' or 'failed'."""
+    """'retry', 'auth', 'no_access', 'dead_link', 'blocked', 'unsupported_type',
+    'too_large' or 'failed'."""
     if isinstance(exc, TooLarge):
         return "too_large"
+    if isinstance(exc, PublicError):
+        return exc.kind
+    if type(exc).__module__.startswith("requests") and type(exc).__name__ in (
+            "ConnectionError", "Timeout", "ReadTimeout", "ConnectTimeout",
+            "ChunkedEncodingError"):
+        return "retry"
     if isinstance(exc, AuthAbort) or type(exc).__name__ == "RefreshError":
         return "auth"
     resp = getattr(exc, "resp", None)
@@ -294,7 +411,8 @@ def classify(exc: BaseException) -> str:
             return "retry"
         if status == 403 and b"ateLimitExceeded" in content:   # (user)RateLimitExceeded
             return "retry"
-        return {401: "auth", 403: "no_access", 404: "not_found"}.get(status, "failed")
+        return {401: "auth", 403: "no_access", 404: "dead_link",
+                410: "dead_link"}.get(status, "failed")
     if isinstance(exc, (ConnectionError, TimeoutError)):
         return "retry"
     if type(exc).__name__ == "TransportError" or type(exc).__module__.startswith("httplib2"):
@@ -370,6 +488,217 @@ class DriveClient:
         return dest.stat().st_size
 
 
+# --------------------------------------------------------------------------- no-login
+
+def sniff_ext(head: bytes) -> str | None:
+    """File type from its first bytes: PDFs and images only."""
+    if head.startswith(b"%PDF"):
+        return "pdf"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tif"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if head[4:8] == b"ftyp" and head[8:12] in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+        return "heic"
+    return None
+
+
+CONFIRM_MARKERS = (b'id="download-form"', b"uc-download-link", b"virus scan warning",
+                   b"can't scan this file for viruses", b"can&#39;t scan this file for viruses")
+BLOCKED_MARKERS = (b"quota exceeded", b"too many users have viewed or downloaded",
+                   b"unusual traffic", b"/sorry/index", b"automated queries")
+NO_ACCESS_MARKERS = (b"servicelogin", b"accounts.google.com/v3/signin", b"request access",
+                     b"you need access", b"you need permission", b"ask for access")
+
+
+def classify_page(body: bytes) -> str:
+    """'confirm' (large-file warning), 'blocked', 'no_access' or 'unknown'."""
+    low = body.lower()
+    if any(m in low for m in CONFIRM_MARKERS):
+        return "confirm"
+    if any(m in low for m in BLOCKED_MARKERS):
+        return "blocked"
+    if any(m in low for m in NO_ACCESS_MARKERS):
+        return "no_access"
+    return "unknown"
+
+
+def confirm_url(body: bytes, base: str) -> str | None:
+    """The 'Download anyway' target of Google's large-file warning page: the
+    download form's action plus its hidden fields, or the older confirm link."""
+    from html import unescape
+    from html.parser import HTMLParser
+    from urllib.parse import urlencode, urljoin
+
+    class P(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.forms, self.cur, self.link = [], None, None
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == "form":
+                self.cur = {"id": a.get("id", ""), "action": a.get("action", ""),
+                            "method": (a.get("method") or "get").lower(), "fields": []}
+                self.forms.append(self.cur)
+            elif tag == "input" and self.cur is not None and a.get("name") \
+                    and (a.get("type") or "").lower() == "hidden":
+                self.cur["fields"].append((a["name"], a.get("value") or ""))
+            elif tag == "a" and a.get("id") == "uc-download-link" and a.get("href"):
+                self.link = a["href"]
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self.cur = None
+
+    p = P()
+    p.feed(body.decode("utf-8", "replace"))
+    forms = [f for f in p.forms if f["id"] == "download-form"] or \
+            [f for f in p.forms if "download" in f["action"] or f["action"].endswith("/uc")]
+    if forms and forms[0]["method"] == "get" and forms[0]["action"]:
+        f = forms[0]
+        return urljoin(base, unescape(f["action"])) + "?" + urlencode(f["fields"])
+    if p.link:
+        return urljoin(base, unescape(p.link))
+    return None
+
+
+def plain_session():
+    """A requests session that sends no cookies or credentials: cookies are
+    refused, and .netrc / environment settings are ignored."""
+    import requests
+    from http.cookiejar import DefaultCookiePolicy
+    s = requests.Session()
+    s.trust_env = False                                  # no .netrc credentials, no env proxies
+    s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))   # accept no cookies
+    return s
+
+
+class PublicClient:
+    """No-login downloads by plain HTTPS, same interface as DriveClient.
+
+    Redirects are followed by hand, one at a time, and only to allowed hosts. A
+    redirect to the Google sign-in host is never followed (no_access). Only the
+    large-file warning page is confirmed, on the same allowed hosts."""
+
+    SIGN_IN_HOSTS = {"accounts.google.com"}
+    MAX_HOPS = 8
+    MAX_PAGE = 2 * 1024 * 1024
+
+    def __init__(self, allowed_hosts, session=None, timeout: float = 60):
+        self.allowed = {h.lower() for h in allowed_hosts}
+        self.session = session if session is not None else plain_session()
+        self.timeout = timeout
+
+    def metadata(self, file_id: str) -> dict:
+        return {"public": True}                          # no metadata without the API
+
+    @staticmethod
+    def start_url(file_id: str, kind: str) -> str:
+        if kind in ("document", "presentation", "drawings"):
+            return f"https://docs.google.com/{kind}/d/{file_id}/export?format=pdf"
+        return f"https://drive.usercontent.google.com/download?id={file_id}&export=download"
+
+    def _check_host(self, url: str) -> None:
+        u = urlparse(url)
+        host = (u.hostname or "").lower()
+        if u.scheme != "https":
+            raise PublicError("failed", "non-https redirect")
+        if host in self.allowed:
+            return
+        if host in self.SIGN_IN_HOSTS:
+            raise PublicError("no_access", "sign-in page")
+        if host.endswith("google.com") and u.path.startswith("/sorry"):
+            raise PublicError("blocked", "unusual-traffic page")
+        raise PublicError("failed", f"redirect to a host not allowed ({host})")
+
+    def _read(self, first: bytes, chunks, limit: int) -> bytes:
+        buf = bytearray(first)
+        for c in chunks:
+            buf += c
+            if len(buf) >= limit:
+                break
+        return bytes(buf)
+
+    def download(self, file_id: str, meta: dict, dest: Path, max_bytes: int) -> int:
+        kind = meta.get("kind", "file")
+        if kind == "spreadsheets":
+            raise PublicError("unsupported_type", "spreadsheet link")
+        url = self.start_url(file_id, kind)
+        confirmed = False
+        for _ in range(self.MAX_HOPS):
+            self._check_host(url)
+            r = self.session.get(url, allow_redirects=False, stream=True, timeout=self.timeout,
+                                 headers={"Accept": "*/*"})
+            try:
+                code = int(r.status_code)
+                if code in (301, 302, 303, 307, 308):
+                    from urllib.parse import urljoin
+                    loc = r.headers.get("Location") or r.headers.get("location")
+                    if not loc:
+                        raise PublicError("failed", f"HTTP {code} without a location")
+                    url = urljoin(url, loc)
+                    continue
+                if code in (404, 410):
+                    raise PublicError("dead_link", f"HTTP {code}")
+                if code == 429 or code >= 500:
+                    raise PublicError("retry", f"HTTP {code}")
+                chunks = r.iter_content(chunk_size=64 * 1024)
+                first = b""
+                for c in chunks:
+                    if c:
+                        first = c
+                        break
+                if code in (401, 403):
+                    page = classify_page(self._read(first, chunks, self.MAX_PAGE))
+                    raise PublicError("blocked" if page == "blocked" else "no_access",
+                                      f"HTTP {code} ({page} page)")
+                if code != 200:
+                    raise PublicError("failed", f"HTTP {code}")
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                ext = sniff_ext(first[:16])
+                if ext is None and ("text/html" in ctype or first.lstrip()[:1] == b"<"):
+                    body = self._read(first, chunks, self.MAX_PAGE)
+                    page = classify_page(body)
+                    if page == "confirm" and not confirmed:
+                        nxt = confirm_url(body, url)
+                        if nxt is None:
+                            raise PublicError("failed", "large-file page without a download form")
+                        url, confirmed = nxt, True
+                        continue
+                    if page in ("blocked", "no_access"):
+                        raise PublicError(page, f"{page} page")
+                    raise PublicError("failed", "unexpected HTML page"
+                                      + (" after confirming" if confirmed else ""))
+                if ext is None:
+                    raise PublicError("unsupported_type", f"not a PDF or image ({ctype or 'no type'})")
+                length = r.headers.get("Content-Length")
+                if length and length.isdigit() and int(length) > max_bytes:
+                    raise TooLarge()
+                written = len(first)
+                with open(dest, "wb") as fh:
+                    fh.write(first)
+                    for c in chunks:
+                        if not c:
+                            continue
+                        written += len(c)
+                        if written > max_bytes:
+                            raise TooLarge()
+                        fh.write(c)
+                if written > max_bytes:
+                    raise TooLarge()
+                return written
+            finally:
+                r.close()
+        raise PublicError("failed", "too many redirects")
+
+
 @dataclass
 class Settings:
     out_dir: Path
@@ -383,6 +712,26 @@ def download_one(client, e: Entry, s: Settings, sleep) -> tuple[str, str]:
     part = None
     try:
         meta = with_retry(lambda: client.metadata(e.file_id), s.attempts, sleep)
+        if meta.get("public"):
+            meta = dict(meta, kind=e.kind)
+            part = s.out_dir / f"{e.file_id}.part"
+
+            def attempt_public():
+                try:
+                    return client.download(e.file_id, meta, part, s.max_bytes)
+                except BaseException:
+                    part.unlink(missing_ok=True)
+                    raise
+
+            got = with_retry(attempt_public, s.attempts, sleep)
+            if got <= 0:
+                part.unlink(missing_ok=True)
+                return "empty", ""
+            with open(part, "rb") as fh:
+                ext = sniff_ext(fh.read(16)) or "bin"
+            final = s.out_dir / f"{e.file_id}.{ext}"
+            os.replace(part, final)
+            return "downloaded", rel(final)
         mime = meta.get("mimeType", "")
         if mime == FOLDER_MIME:
             return "is_folder", ""
@@ -420,7 +769,9 @@ def download_one(client, e: Entry, s: Settings, sleep) -> tuple[str, str]:
             s.log(e.index, exc, e.file_id)
         if kind == "auth":
             raise AuthAbort() from exc
-        if kind in ("too_large", "no_access", "not_found"):
+        if kind == "blocked":
+            raise BlockedAbort() from exc
+        if kind in ("too_large", "no_access", "dead_link", "unsupported_type"):
             return kind, ""
         return "failed", ""
 
@@ -447,7 +798,12 @@ def process(entries: list[Entry], client_factory, s: Settings, limit: int | None
         if attempted:
             sleep(s.delay)
         attempted += 1
-        e.status, e.local_file = download_one(client, e, s, sleep)
+        try:
+            e.status, e.local_file = download_one(client, e, s, sleep)
+        except BlockedAbort:
+            e.status = "blocked"
+            out(f"[{e.index}/{total}] blocked")
+            raise
         out(f"[{e.index}/{total}] {e.status}")
 
 
@@ -657,7 +1013,9 @@ def print_counts(stats: list[WorkbookStats], entries: list[Entry], cfg: dict, ou
         out(f"  not downloadable: folder links {st.folder_links}, other hosts "
             f"{st.other_host_links}, unrecognised links {st.unrecognised_links}; "
             f"rows with no file link {st.rows_without_file_link}")
-    exp_total = cfg.get("expected_total")
+    # The total is a self-test for the known workbooks: only checked when exactly they run.
+    known = {w["name"] for w in cfg["workbooks"]}
+    exp_total = cfg.get("expected_total") if {st.name for st in stats} == known else None
     shared = sum(len(e.workbooks) > 1 for e in entries)
     verdict = "" if exp_total is None else (
         f" (expected {exp_total}: OK)" if exp_total == len(entries)
@@ -684,9 +1042,49 @@ def print_summary(entries: list[Entry], out=print) -> None:
             "shared with, or ask for the zip fallback (README).")
 
 
+def workbook_paths(args_paths: list[Path] | None, cfg: dict, base: Path
+                   ) -> list[tuple[str, Path, str | None]]:
+    """(name, path, sheet or None) per workbook: --workbook files and folders, else
+    the known workbooks in config.yaml. Known files keep their configured name and
+    sheet."""
+    known = {(base / w["file"]).resolve(): (w["name"], w.get("sheet"))
+             for w in cfg["workbooks"]}
+    if not args_paths:
+        return [(w["name"], base / w["file"], w.get("sheet")) for w in cfg["workbooks"]]
+    files: list[Path] = []
+    for p in args_paths:
+        p = p if p.is_absolute() else Path.cwd() / p
+        if p.is_dir():
+            found = sorted(x for x in p.glob("*.xlsx") if not x.name.startswith("~$"))
+            if not found:
+                raise SystemExit(f"No .xlsx workbooks in folder {p.name}")
+            files += found
+        elif p.is_file():
+            files.append(p)
+        else:
+            raise SystemExit(f"Workbook not found: {p.name}")
+    out, seen, names = [], set(), set()
+    for f in files:
+        r = f.resolve()
+        if r in seen:
+            continue
+        seen.add(r)
+        name, sheet = known.get(r, (f.stem, None))
+        if name in names:
+            raise SystemExit(f"Two workbooks would both be called '{name}'; rename one.")
+        names.add(name)
+        out.append((name, f, sheet))
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    ap.add_argument("--workbook", type=Path, action="append", metavar="PATH",
+                    help="workbook file or folder of workbooks (repeatable); "
+                         "default: the known workbooks in config.yaml")
+    ap.add_argument("--no-login", action="store_true",
+                    help="download public ('anyone with the link') files without signing in")
     ap.add_argument("--dry-run", action="store_true",
                     help="collect and count only; no sign-in, no network")
     ap.add_argument("--limit", type=int, metavar="N",
@@ -702,6 +1100,8 @@ def main(argv=None) -> int:
         ap.error("--limit must be 1 or more")
     if args.from_zip and not args.id_list:
         ap.error("--from-zip needs --id-list")
+    if args.from_zip and args.no_login:
+        ap.error("--from-zip and --no-login can't be combined")
 
     for name in ("googleapiclient", "google_auth_oauthlib", "google", "urllib3", "httplib2"):
         logging.getLogger(name).setLevel(logging.CRITICAL)   # their logs can contain URLs
@@ -710,17 +1110,24 @@ def main(argv=None) -> int:
     base = args.config.resolve().parent
     out_dir = base / cfg["output_dir"]
     csv_path = base / cfg["mapping_csv"]
+    rows_path = base / cfg["rows_csv"]
     log_path = base / cfg["error_log"]
     env_path = base / ".env"
-    ensure_ignored([f"{cfg['output_dir']}/probe", cfg["mapping_csv"], cfg["error_log"], ".env"])
+    ensure_ignored([f"{cfg['output_dir']}/probe", cfg["mapping_csv"], cfg["rows_csv"],
+                    cfg["error_log"], ".env"])
 
     allowed = {h.lower() for h in cfg["allowed_hosts"]}
-    stats = [collect_workbook(base / w["file"], w["name"], w["sheet"], w["column"],
-                              w.get("header", "Declaration"), int(cfg.get("header_row", 1)),
-                              allowed)
-             for w in cfg["workbooks"]]
+    header_names = cfg.get("header_names") or ["Declaration"]
+    search_rows = int(cfg.get("header_search_rows", 5))
+    stats = []
+    for name, path, only_sheet in workbook_paths(args.workbook, cfg, base):
+        sheet, column, header_row = find_declaration_column(path, header_names, search_rows,
+                                                            only_sheet)
+        stats.append(collect_workbook(path, name, sheet, column, header_names, header_row,
+                                      allowed))
     entries = merge(stats)
     counts_ok = print_counts(stats, entries, cfg)
+    write_rows_csv(stats, rows_path)
 
     if args.dry_run:
         on_disk = 0
@@ -735,28 +1142,39 @@ def main(argv=None) -> int:
         return 0
 
     if not counts_ok and not args.yes:
-        answer = input("Counts differ from config.yaml. Continue anyway? [y/N] ").strip().lower()
-        if answer != "y":
-            print("Stopped; nothing was downloaded.")
-            return 1
+        print("Stopped before any network request: counts differ from config.yaml (see "
+              "above). Check the workbooks, or re-run with --yes to continue anyway.")
+        return 1
 
     max_bytes = int(float(cfg["max_file_mb"]) * 1024 * 1024)
+    blocked = False
     try:
         if args.from_zip:
             import_from_zips(entries, args.from_zip, args.id_list, out_dir, max_bytes)
         else:
             s = Settings(out_dir, max_bytes, float(cfg["request_delay_s"]),
                          int(cfg["max_retries"]), ErrorLog(log_path))
-            process(entries, lambda: DriveClient(get_credentials(env_path)), s, args.limit)
+            if args.no_login:
+                factory = lambda: PublicClient(allowed)          # noqa: E731
+            else:
+                factory = lambda: DriveClient(get_credentials(env_path))   # noqa: E731
+            process(entries, factory, s, args.limit)
     except AuthAbort:
         print("Stopped: Google sign-in was rejected mid-run. Delete the "
               f"{ENV_TOKEN} line from .env and run again.")
+    except BlockedAbort:
+        blocked = True
+        print("STOPPED: Google answered with a quota or 'unusual traffic' page. Downloads "
+              "from this machine are being blocked; nothing was worked around. Wait (usually "
+              "24 hours) or use the login mode or the zip fallback.")
     except KeyboardInterrupt:
         print("Interrupted.")
     finally:
         write_csv(entries, csv_path)
         print_summary(entries)
         print(f"Mapping written to {cfg['mapping_csv']}")
+    if blocked:
+        return 4
     return 0 if all(e.status in OK_STATUSES or e.status == "not_attempted"
                     for e in entries) else 2
 

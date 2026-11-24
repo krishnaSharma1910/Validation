@@ -197,7 +197,7 @@ class ProcessTests(unittest.TestCase):
         out, _ = self.run_process(entries, client)
         status = {e.file_id: e.status for e in entries}
         self.assertEqual(status, {A: "downloaded", B: "downloaded", C: "downloaded",
-                                  D: "too_large", E_: "not_found", F: "no_access",
+                                  D: "too_large", E_: "dead_link", F: "no_access",
                                   G: "is_folder"})
         self.assertEqual((self.out_dir / f"{A}.pdf").read_bytes(), b"%PDF1")
         self.assertTrue((self.out_dir / f"{B}.jpg").is_file())
@@ -267,7 +267,7 @@ class RetryClassifyTests(unittest.TestCase):
         self.assertEqual(dd.classify(FakeHttpError(403, b'{"reason":"userRateLimitExceeded"}')),
                          "retry")
         self.assertEqual(dd.classify(FakeHttpError(403)), "no_access")
-        self.assertEqual(dd.classify(FakeHttpError(404)), "not_found")
+        self.assertEqual(dd.classify(FakeHttpError(404)), "dead_link")
         self.assertEqual(dd.classify(FakeHttpError(401)), "auth")
         self.assertEqual(dd.classify(TimeoutError()), "retry")
         self.assertEqual(dd.classify(ValueError()), "failed")
@@ -279,7 +279,7 @@ class RetryClassifyTests(unittest.TestCase):
         except ImportError:
             self.skipTest("google client libraries not installed")
         self.assertEqual(dd.classify(HttpError(httplib2.Response({"status": 404}), b"")),
-                         "not_found")
+                         "dead_link")
         self.assertEqual(dd.classify(HttpError(httplib2.Response({"status": 503}), b"")),
                          "retry")
 
@@ -357,6 +357,354 @@ class CsvTests(unittest.TestCase):
                                    "status"])
         self.assertEqual(rows[1], ["1", "CINI+SWASTI", "3", A, "samples/declarations/x.pdf",
                                    "downloaded"])
+
+
+# --------------------------------------------------------------------------- no-login
+
+PUB_HOSTS = {"drive.google.com", "docs.google.com", "drive.usercontent.google.com"}
+PDF = b"%PDF-1.7\n" + b"0" * 50
+JPG = b"\xff\xd8\xff\xe0" + b"1" * 50
+SIGN_IN = "https://accounts.google.com/ServiceLogin?continue=https://drive.google.com/x"
+WARNING_PAGE = (b"<!DOCTYPE html><html><head><title>Google Drive - Virus scan warning</title>"
+                b"</head><body><p>Google Drive can't scan this file for viruses.</p>"
+                b'<form id="download-form" action="https://drive.usercontent.google.com/download"'
+                b' method="get"><input type="submit" value="Download anyway">'
+                b'<input type="hidden" name="id" value="IDX"><input type="hidden" name="export"'
+                b' value="download"><input type="hidden" name="confirm" value="t">'
+                b'<input type="hidden" name="uuid" value="u-1"></form></body></html>')
+EVIL_WARNING = WARNING_PAGE.replace(b"https://drive.usercontent.google.com/download",
+                                    b"https://evil.example/download")
+QUOTA_PAGE = (b"<html><body><p>Sorry, you can't view or download this file at this time.</p>"
+              b"<p>Too many users have viewed or downloaded this file recently.</p></body></html>")
+ACCESS_PAGE = (b"<html><head><title>Google Drive</title></head><body>You need access. "
+               b"<button>Request access</button></body></html>")
+OTHER_PAGE = b"<html><body><h1>Something unexpected</h1></body></html>"
+
+
+class FakeResp:
+    def __init__(self, status, body=b"", headers=None):
+        self.status_code = status
+        self.body = body
+        self.headers = dict(headers or {})
+        if body and "Content-Type" not in self.headers:
+            self.headers["Content-Type"] = ("text/html; charset=utf-8"
+                                            if body.lstrip()[:1] == b"<"
+                                            else "application/octet-stream")
+        self.closed = False
+
+    def iter_content(self, chunk_size=1):
+        for i in range(0, len(self.body), 7):            # small chunks
+            yield self.body[i:i + 7]
+
+    def close(self):
+        self.closed = True
+
+
+def redirect(to):
+    return FakeResp(302, headers={"Location": to})
+
+
+class FakeSession:
+    """Answers by file ID (and 'confirm' for the second step); records every URL."""
+
+    def __init__(self, script):
+        self.script = {k: list(v) for k, v in script.items()}
+        self.urls, self.kwargs = [], []
+
+    def get(self, url, **kw):
+        from urllib.parse import parse_qs, urlparse
+        self.urls.append(url)
+        self.kwargs.append(kw)
+        u = urlparse(url)
+        q = parse_qs(u.query)
+        key = (q.get("id") or [""])[0] or url
+        if "confirm" in q:
+            key = key + ":confirm"
+        if key not in self.script:
+            key = next(k for k in self.script if k in url)
+        return self.script[key].pop(0)
+
+
+class PublicClientTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out_dir = Path(self.tmp.name) / "decl"
+        self.log_path = Path(self.tmp.name) / "errors.log"
+        self.sleeps = []
+        self.s = dd.Settings(self.out_dir, 1000, 0.5, 3, dd.ErrorLog(self.log_path))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_public(self, script, ids, limit=None, kinds=None):
+        session = FakeSession(script)
+        client = dd.PublicClient(PUB_HOSTS, session=session)
+        entries = entries_for(*ids)
+        for e in entries:
+            e.kind = (kinds or {}).get(e.file_id, "file")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            try:
+                dd.process(entries, lambda: client, self.s, limit, sleep=self.sleeps.append)
+            finally:
+                dd.print_summary(entries)
+        return entries, session, buf.getvalue()
+
+    def status(self, entries):
+        return {e.file_id: e.status for e in entries}
+
+    def test_every_status(self):
+        script = {
+            A: [FakeResp(200, PDF)],                                   # PDF
+            B: [redirect(f"https://drive.usercontent.google.com/download?id={B}&x=1"),
+                FakeResp(200, JPG)],                                   # same-host redirect
+            C: [FakeResp(404)],
+            D: [FakeResp(410)],
+            E_: [redirect(SIGN_IN)],                                   # sign-in: not followed
+            F: [FakeResp(403, ACCESS_PAGE)],
+            G: [FakeResp(200, ACCESS_PAGE)],                           # request-access page
+        }
+        entries, session, out = self.run_public(script, [A, B, C, D, E_, F, G])
+        self.assertEqual(self.status(entries),
+                         {A: "downloaded", B: "downloaded", C: "dead_link", D: "dead_link",
+                          E_: "no_access", F: "no_access", G: "no_access"})
+        self.assertEqual((self.out_dir / f"{A}.pdf").read_bytes(), PDF)
+        self.assertEqual((self.out_dir / f"{B}.jpg").read_bytes(), JPG)
+        self.assertFalse(any("accounts.google.com" in u for u in session.urls))
+        self.assertNotIn("not_found", out)
+        for x in (A, B, C, D, E_, F, G):
+            self.assertNotIn(x, out)
+        self.assertEqual(list(self.out_dir.glob("*.part")), [])
+
+    def test_no_cookies_or_credentials_sent(self):
+        _, session, _ = self.run_public({A: [FakeResp(200, PDF)]}, [A])
+        for kw in session.kwargs:
+            self.assertFalse(kw.get("allow_redirects"))
+            self.assertNotIn("cookies", kw)
+            self.assertNotIn("auth", kw)
+            self.assertNotIn("Cookie", kw.get("headers") or {})
+            self.assertNotIn("Authorization", kw.get("headers") or {})
+        real = dd.plain_session()
+        self.assertFalse(real.trust_env)                         # no .netrc credentials
+        self.assertEqual(tuple(real.cookies.get_policy().allowed_domains()), ())   # no cookies kept
+        from http.cookiejar import Cookie
+        import urllib.request
+        c = Cookie(0, "NID", "abc", None, False, ".google.com", True, True, "/", True,
+                   True, None, False, None, None, {})
+        req = urllib.request.Request("https://drive.google.com/x")
+        self.assertFalse(real.cookies.get_policy().set_ok(c, req))
+
+    def test_large_file_warning_confirmed_on_same_host(self):
+        script = {A: [FakeResp(200, WARNING_PAGE.replace(b"IDX", A.encode()))],
+                  A + ":confirm": [FakeResp(200, PDF)]}
+        entries, session, _ = self.run_public(script, [A])
+        self.assertEqual(entries[0].status, "downloaded")
+        self.assertIn("confirm=t", session.urls[1])
+        self.assertTrue(session.urls[1].startswith("https://drive.usercontent.google.com/"))
+
+    def test_warning_pointing_elsewhere_is_refused(self):
+        entries, session, _ = self.run_public({A: [FakeResp(200, EVIL_WARNING)]}, [A])
+        self.assertEqual(entries[0].status, "failed")
+        self.assertFalse(any("evil.example" in u for u in session.urls))
+        self.assertIn("not allowed", self.log_path.read_text())
+
+    def test_retry_then_success_and_give_up(self):
+        script = {A: [FakeResp(429), FakeResp(503), FakeResp(200, PDF)],
+                  B: [FakeResp(500)] * 5}
+        entries, session, _ = self.run_public(script, [A, B])
+        self.assertEqual(self.status(entries), {A: "downloaded", B: "failed"})
+        self.assertEqual(sum(B in u for u in session.urls), 3)  # max_retries attempts
+        self.assertEqual(self.sleeps.count(0.5), 1)            # delay between the two files
+
+    def test_unexpected_html_and_non_pdf(self):
+        script = {A: [FakeResp(200, OTHER_PAGE)],
+                  B: [FakeResp(200, b"PK\x03\x04docx-ish-zip-bytes")],
+                  C: [FakeResp(200, PDF, {"Content-Length": "5000"})]}
+        entries, _, _ = self.run_public(script, [A, B, C])
+        self.assertEqual(self.status(entries),
+                         {A: "failed", B: "unsupported_type", C: "too_large"})
+        self.assertEqual(list(self.out_dir.iterdir()), [])
+
+    def test_quota_page_stops_the_run(self):
+        script = {A: [FakeResp(200, PDF)], B: [FakeResp(200, QUOTA_PAGE)],
+                  C: [FakeResp(200, PDF)]}
+        with self.assertRaises(dd.BlockedAbort):
+            self.run_public(script, [A, B, C])
+        self.assertTrue((self.out_dir / f"{A}.pdf").is_file())
+        self.assertFalse((self.out_dir / f"{C}.pdf").exists())
+
+    def test_unusual_traffic_redirect_is_blocked(self):
+        script = {A: [redirect("https://www.google.com/sorry/index?continue=x")]}
+        with self.assertRaises(dd.BlockedAbort):
+            self.run_public(script, [A])
+
+    def test_google_doc_exported_and_sheet_skipped(self):
+        script = {f"/document/d/{A}/export": [FakeResp(200, PDF)]}
+        entries, session, _ = self.run_public(script, [A, B],
+                                              kinds={A: "document", B: "spreadsheets"})
+        self.assertEqual(self.status(entries), {A: "downloaded", B: "unsupported_type"})
+        self.assertTrue(session.urls[0].startswith("https://docs.google.com/document/"))
+
+    def test_limit_and_resume(self):
+        self.out_dir.mkdir(parents=True)
+        (self.out_dir / f"{A}.pdf").write_bytes(PDF)
+        script = {B: [FakeResp(200, PDF)], C: [FakeResp(200, PDF)]}
+        entries, session, out = self.run_public(script, [A, B, C], limit=1)
+        self.assertEqual([e.status for e in entries],
+                         ["skipped_existing", "downloaded", "not_attempted"])
+        self.assertEqual(len(session.urls), 1)
+        self.assertIn("not_attempted (--limit): 1 files", out)
+        entries, session, _ = self.run_public(script, [A, B, C])          # resume
+        self.assertEqual([e.status for e in entries],
+                         ["skipped_existing", "skipped_existing", "downloaded"])
+        self.assertEqual(len(session.urls), 1)
+
+
+class PageTests(unittest.TestCase):
+    def test_classify_page(self):
+        self.assertEqual(dd.classify_page(WARNING_PAGE), "confirm")
+        self.assertEqual(dd.classify_page(QUOTA_PAGE), "blocked")
+        self.assertEqual(dd.classify_page(ACCESS_PAGE), "no_access")
+        self.assertEqual(dd.classify_page(OTHER_PAGE), "unknown")
+
+    def test_sniff(self):
+        self.assertEqual(dd.sniff_ext(PDF), "pdf")
+        self.assertEqual(dd.sniff_ext(JPG), "jpg")
+        self.assertEqual(dd.sniff_ext(b"\x89PNG\r\n\x1a\nxxxx"), "png")
+        self.assertIsNone(dd.sniff_ext(b"<html>"))
+
+
+# --------------------------------------------------------------------------- workbooks
+
+def book(path: Path, sheets: dict):
+    """sheets: name -> {(row, col): value}."""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, cells in sheets.items():
+        ws = wb.create_sheet(name)
+        for (r, c), v in cells.items():
+            ws.cell(row=r, column=c).value = v
+    wb.save(path)
+    return path
+
+
+class HeaderAndWorkbookTests(unittest.TestCase):
+    NAMES = ["Declaration", "Declaration Form", "Declaration Link"]
+
+    def test_found_on_any_sheet_and_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = book(Path(tmp) / "a.xlsx", {"Notes": {(1, 1): "hello"},
+                                            "Data": {(2, 1): "Name",
+                                                     (2, 7): "  declaration  FORM "}})
+            self.assertEqual(dd.find_declaration_column(p, self.NAMES), ("Data", "G", 2))
+
+    def test_missing_or_twice_stops_naming_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = book(Path(tmp) / "nohdr.xlsx", {"Data": {(1, 1): "Declarations received?"}})
+            with self.assertRaises(SystemExit) as cm:
+                dd.find_declaration_column(p, self.NAMES)
+            self.assertIn("nohdr.xlsx", str(cm.exception))
+            p = book(Path(tmp) / "twice.xlsx", {"A": {(1, 3): "Declaration"},
+                                                "B": {(1, 2): "Declaration Link"}})
+            with self.assertRaises(SystemExit) as cm:
+                dd.find_declaration_column(p, self.NAMES)
+            self.assertIn("twice.xlsx", str(cm.exception))
+            self.assertEqual(dd.find_declaration_column(p, self.NAMES, sheet="B"),
+                             ("B", "B", 1))
+
+    def test_usp_variants_collapse_and_rows_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = book(Path(tmp) / "u.xlsx", {"S": {
+                (1, 2): "Declaration",
+                (2, 2): f"https://drive.google.com/file/d/{A}/view?usp=sharing",
+                (3, 2): f"https://drive.google.com/file/d/{A}/view?usp=drive_link",
+                (4, 2): f"https://drive.google.com/open?id={A}",
+                (5, 2): f"https://drive.google.com/file/d/{B}/view?usp=sharing"}})
+            st = dd.collect_workbook(p, "U", "S", "B", self.NAMES, 1, ALLOWED)
+            self.assertEqual(st.order, [A, B])
+            self.assertEqual(st.rows[A], [2, 3, 4])
+            out = Path(tmp) / "rows.csv"
+            dd.write_rows_csv([st], out)
+            with open(out, encoding="utf-8") as fh:
+                rows = list(csv.reader(fh))
+            self.assertEqual(rows[0], ["workbook", "file", "sheet", "column", "header_row",
+                                       "row", "file_id"])
+            self.assertEqual(len(rows), 5)
+
+
+class MainTests(unittest.TestCase):
+    """main() end to end on synthetic workbooks; never touches the network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self._ignored, self._public = dd.ensure_ignored, dd.PublicClient
+        dd.ensure_ignored = lambda paths: None
+        self.constructed = []
+        test = self
+
+        class NoNetwork:
+            def __init__(self, *a, **k):
+                test.constructed.append(1)
+                raise AssertionError("network client created")
+
+        dd.PublicClient = NoNetwork
+
+    def tearDown(self):
+        dd.ensure_ignored, dd.PublicClient = self._ignored, self._public
+        self.tmp.cleanup()
+
+    def config(self, expected):
+        import yaml
+        book(self.base / "one.xlsx", {"S": {(1, 1): "Declaration", (2, 1): file_url(A),
+                                            (3, 1): file_url(B)}})
+        cfg = {"declarations": {
+            "header_names": ["Declaration"], "header_search_rows": 5,
+            "workbooks": [{"name": "ONE", "file": "one.xlsx", "expected_files": expected}],
+            "expected_total": expected, "output_dir": "decl", "mapping_csv": "w/map.csv",
+            "rows_csv": "w/rows.csv", "error_log": "w/err.log", "allowed_hosts": sorted(ALLOWED),
+            "max_file_mb": 1, "request_delay_s": 0, "max_retries": 1}}
+        path = self.base / "config.yaml"
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        return path
+
+    def test_count_mismatch_stops_before_network(self):
+        cfg = self.config(expected=3)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = dd.main(["--config", str(cfg), "--no-login"])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.constructed, [])
+        self.assertIn("ONE", buf.getvalue())
+        self.assertIn("DIFFERENT", buf.getvalue())
+        self.assertIn("before any network request", buf.getvalue())
+
+    def test_yes_overrides_mismatch(self):
+        cfg = self.config(expected=3)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(AssertionError):          # reaches the (fake) network
+                dd.main(["--config", str(cfg), "--no-login", "--yes"])
+        self.assertEqual(self.constructed, [1])
+
+    def test_folder_of_workbooks_and_dry_run(self):
+        cfg = self.config(expected=2)
+        folder = self.base / "books"
+        folder.mkdir()
+        book(folder / "two.xlsx", {"X": {(3, 4): "Declaration Form"}})
+        book(folder / "three.xlsx", {"Y": {(1, 2): "Declaration", (2, 2): file_url(C)}})
+        import yaml
+        c = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        c["declarations"]["header_names"] = ["Declaration", "Declaration Form"]
+        cfg.write_text(yaml.safe_dump(c), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = dd.main(["--config", str(cfg), "--workbook", str(folder), "--dry-run"])
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("three: rows with a declaration 1", out)
+        self.assertIn("two: rows with a declaration 0", out)
+        self.assertNotIn(C, out)
 
 
 if __name__ == "__main__":
