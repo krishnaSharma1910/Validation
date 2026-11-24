@@ -15,6 +15,7 @@ Up to date as of 20 Nov 2026. It contains counts and results only, never persona
 | 20 Nov | `0aa4466` | Akshit: rule exception for a one-off Google Drive download helper for declaration forms (read-only, tokens in `.env`) |
 | 20 Nov | `1df0093` | CLAUDE.md: Krishna and Akshit can each commit, push, merge and change rules, keeping the other informed |
 | 16 Nov | `7aa989a` | Document reader: engine adapter (local + Sarvam, disabled), panchayat report checks, accuracy against a reference |
+| 24 Nov | (this PR) | Akshit: rule exception for downloading the same declaration forms without a login when they are shared as "anyone with the link" (no cookies or tokens, Drive hosts only, `no_access` files left alone) |
 
 ## Photo checker
 

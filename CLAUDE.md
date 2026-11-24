@@ -39,6 +39,16 @@ Two parts:
     are saved straight into a gitignored folder on the local machine. No data is
     sent to any cloud AI, browser agent or third party. The console shows counts only, never
     links or IDs. The checkers themselves still never download.
+  - *Exception: public declaration forms, no login.* The same helper may also download those
+    same files (only the Google Drive files linked in the Declaration column of the workbooks
+    given to the helper) without any Google login, by plain HTTPS from the maintainer's own
+    machine, when they are shared as "anyone with the link". It sends no cookies, credentials
+    or tokens, contacts only the Google Drive hosts in `declarations.allowed_hosts`, and never
+    signs in or works around a login page, access request or block: such files are recorded
+    as `no_access` and left alone. Files are saved straight into a gitignored folder on the
+    local machine. No data is sent to any cloud AI, browser agent or third party. The console
+    shows counts only, never links or IDs. A pipeline script may call this helper, but the
+    checkers themselves still never download.
 - **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. If
   something needs a login, stop and ask. API keys live only in `.env` (gitignored). Never
   hardcode, print or commit them.
