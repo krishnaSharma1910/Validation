@@ -75,6 +75,22 @@ the same way before switching anything on.
   fix ON side by side, with the box legend and a tile-grid picture. It is built from
   `reports/annotated/`.
 
+### Leg-only boxes (24 Nov)
+
+- **Problem:** with 4×4 tiles, a tile that starts at a standing person's waist sees only their
+  legs and boxes them as a person. That adds a person, and the male/female step then reads the
+  waist as a "head" and guesses (seen as three "M" boxes on girls' legs in an August photo).
+- **Why it got through:** boxes touching an inner tile edge are dropped as cut, but only within
+  a fixed 4 px, and the leg boxes started 1–5 px past it.
+- **Tried, rejected:** a wider edge margin (2% / 4% of the tile) dropped real people: model
+  within ±3 of verified fell from 16/21 to 11/21 and 9/21. `tile_edge_margin` stays 0.
+- **Tried, rejected:** dropping any face-less box starting at a tile edge under someone already
+  counted removed 8 boxes on the 21 photos, 6 of them real seated students (checked by eye).
+- **Adopted (`drop_lower_body_fragments`):** as above, but only tall, narrow boxes (height ≥ 1.5 ×
+  width). On the 21 photos it removes 2 boxes, both body fragments; agreement with the verified
+  counts stays 16/21. On the August photo it removes the three leg boxes (25 → 22). Dropped boxes
+  are drawn as thin orange "dup".
+
 ### Known issues
 
 - **Sample photo over-count:** on sample Class-7, 4×4 gives 33 against a true 31. An anatomy

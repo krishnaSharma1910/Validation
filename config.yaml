@@ -113,6 +113,20 @@ checks:
     # instead of ~7 s. Use 2 for speed.
     tiles: 4
     tile_overlap: 0.25
+    # Extra margin (share of tile size) for treating a box as cut by an inner tile edge; boxes
+    # are always treated as cut within 4 px. Measured 23 Nov on the 21 pilot photos: 0.02 and
+    # 0.04 dropped real people (model within ±3 of verified: 16 -> 11 and 9 of 21). Keep 0.
+    tile_edge_margin: 0
+    # Leg-only boxes: a tile starting at someone's waist boxes their legs as a "person", which
+    # adds a person and gets a wrong male/female label from the waist. Dropped when the box has
+    # no face, is tall and narrow, its top is within fragment_edge_frac of a tile's top edge, and someone already
+    # counted starts clearly higher and overlaps it sideways by fragment_x_overlap.
+    drop_lower_body_fragments: true
+    fragment_edge_frac: 0.02
+    fragment_x_overlap: 0.5
+    # Only boxes at least this many times taller than wide. Without it (23 Nov, 21 pilot photos)
+    # 6 of 8 dropped boxes were real seated students whose box started at a tile edge.
+    fragment_min_aspect: 1.5
     # Double-box fix: tiling sometimes gives one front-row person a full-body box
     # plus a separate head-and-shoulders box. When on, a "person only" box (no face
     # matched) lying more than nested_box_overlap inside another person's box is

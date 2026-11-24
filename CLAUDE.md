@@ -85,6 +85,7 @@ How a change happens:
 | `exif_data.py` | EXIF reader for the EXIF cross-check |
 | `pin_directory.py` | India Post PIN directory (local CSV) and distance |
 | `evaluate_headcount.py` | Headcount accuracy harness, reviewer CSV merge, a/b/c comparison, `--set` overrides |
+| `count_folder.py` | Headcount + male/female for every photo in a folder (e.g. an unzipped SharePoint month folder); Excel + local HTML page |
 | `evaluate_gender.py` | Male/female split accuracy against an Excel's male/female columns; review CSV with `verified_male/female` |
 | `doc_extract.py` | Document engine adapter: `local` (RapidOCR + table rebuild) and `sarvam` (disabled) |
 | `check_documents.py` | Document checks, Excel report, `--reference` accuracy |

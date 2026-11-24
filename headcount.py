@@ -208,8 +208,12 @@ class HeadcountDetector:
 
         n, ov = self.cfg["tiles"], self.cfg["tile_overlap"]
         if n > 1:
-            tw, tht = int(w / (n - (n - 1) * ov)), int(h / (n - (n - 1) * ov))
-            edge = 4
+            tw, tht = int(w / (n - (n - 1) * ov)), int(h / (n - (n - 1) * ov))  # same as tile_starts()
+            # A box this close to an inner tile edge is treated as cut. Box edges move a few
+            # pixels when a tile is resized for the detector, so a fixed 4 px let half-people
+            # (legs whose tile starts at the waist) through on 12 MP photos.
+            m = self.cfg.get("tile_edge_margin", 0)
+            ex, ey = max(4, m * tw), max(4, m * tht)
             for i in range(n):
                 for j in range(n):
                     x0, y0 = min(int(j * tw * (1 - ov)), w - tw), min(int(i * tht * (1 - ov)), h - tht)
@@ -221,13 +225,13 @@ class HeadcountDetector:
                     # image or a neighbouring tile sees them whole.
                     cut = np.zeros(len(b), bool)
                     if x0 > 0:
-                        cut |= b[:, 0] <= x0 + edge
+                        cut |= b[:, 0] <= x0 + ex
                     if y0 > 0:
-                        cut |= b[:, 1] <= y0 + edge
+                        cut |= b[:, 1] <= y0 + ey
                     if x1 < w:
-                        cut |= b[:, 0] + b[:, 2] >= x1 - edge
+                        cut |= b[:, 0] + b[:, 2] >= x1 - ex
                     if y1 < h:
-                        cut |= b[:, 1] + b[:, 3] >= y1 - edge
+                        cut |= b[:, 1] + b[:, 3] >= y1 - ey
                     all_boxes.append(b[~cut])
                     all_scores.append(s[~cut])
 
@@ -299,9 +303,51 @@ class HeadcountDetector:
         people, nested = self.combine(faces, bodies), []
         if self.cfg.get("drop_nested_boxes"):
             people, nested = self.drop_nested(people, self.cfg["nested_box_overlap"])
+        if self.cfg.get("drop_lower_body_fragments"):
+            people, frags = self.drop_fragments(people, img.size)
+            nested += frags
         if self.gender:
             self.gender.classify(np.array(img), people)
         return HeadcountResult(faces, bodies, people, ignored, nested)
+
+    def tile_starts(self, w: int, h: int) -> tuple[list[int], list[int], int, int]:
+        """Left and top edges of the N x N tiles, plus the tile width and height."""
+        n, ov = self.cfg["tiles"], self.cfg["tile_overlap"]
+        tw, tht = int(w / (n - (n - 1) * ov)), int(h / (n - (n - 1) * ov))
+        xs = [min(int(j * tw * (1 - ov)), w - tw) for j in range(n)]
+        ys = [min(int(i * tht * (1 - ov)), h - tht) for i in range(n)]
+        return xs, ys, tw, tht
+
+    def drop_fragments(self, people: list[Person], size: tuple[int, int]) -> tuple[list[Person], list[Person]]:
+        """Drop lower-body fragments: a tile that starts at someone's waist sees only their legs
+        and boxes them as a person. Dropped: a tall, narrow person-only box (no face) whose top lies on an inner
+        tile's top edge AND that sits under someone already counted in the same column (their box
+        or face starts clearly higher and overlaps it sideways). Both must hold, so real people
+        near a tile edge are kept.
+        """
+        if self.cfg["tiles"] < 2:
+            return people, []
+        _, ys, _, tht = self.tile_starts(*size)
+        near = self.cfg["fragment_edge_frac"] * tht
+        need = self.cfg["fragment_x_overlap"]
+        kept, dropped = list(people), []
+        for p in people:
+            if p.source != "person":
+                continue
+            x, y, w, h = p.box
+            if h < self.cfg["fragment_min_aspect"] * w:  # legs are tall and narrow; a seated person
+                continue                                # cut at the head is square or wide: keep
+            if not any(y0 > 0 and abs(y - y0) <= near for y0 in ys):
+                continue
+            for o in kept:
+                if o is p or o.box[1] > y - 0.25 * h:
+                    continue
+                ox, _, ow, _ = o.box
+                if max(0, min(x + w, ox + ow) - max(x, ox)) >= need * min(w, ow):
+                    kept.remove(p)
+                    dropped.append(p)
+                    break
+        return kept, dropped
 
     @classmethod
     def drop_nested(cls, people: list[Person], limit: float) -> tuple[list[Person], list[Person]]:
@@ -357,7 +403,7 @@ class HeadcountDetector:
         bar = np.full((bar_h, w, 3), 32, np.uint8)
         cv2.putText(bar, header, (10, int(28 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.75 * scale, (255, 255, 255), thick)
         cv2.putText(bar, "green = person+face   orange = person only   magenta = face only   cyan = face   "
-                         "grey = ignored (in stamp area)   thin orange 'dup' = dropped duplicate"
+                         "grey = ignored (in stamp area)   thin orange 'dup' = dropped duplicate or leg-only box"
                          + ("   M / F / ? = male / female / unknown (estimate)" if res.has_gender else ""),
                     (10, int(58 * scale)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, (200, 200, 200), 1)
         vis = np.vstack([bar, vis])

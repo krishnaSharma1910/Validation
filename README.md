@@ -174,6 +174,20 @@ else the printed lat/long), then compared with the printed lat/long. Because the
 longer comes from the printed lat/long, an edited lat/long can't hide itself, including a shift
 of exactly 1°.
 
+## Counting a whole folder of photos
+
+For photo folders with no records sheet (e.g. SharePoint `Photos/<month>/<school>/`): in
+SharePoint select the folder, click **Download** (you get a ZIP), unzip it into `real data/`, then
+
+```
+.venv\Scripts\python count_folder.py --folder "real data/Photos August"
+```
+
+It writes `reports/folder_counts_<folder>_<time>.xlsx` (month folder, school folder, image name,
+total, male, female, unknown, faces, persons, confidence, link to the boxed image) and an `.html`
+page beside it to view the results. Both stay local. Avoid OneDrive "Add shortcut": the synced
+placeholders stalled and froze File Explorer; the tool skips any photo OneDrive hasn't downloaded.
+
 ## The report
 
 - **Photos**: one row per photo, with:
