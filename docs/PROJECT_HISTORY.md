@@ -91,6 +91,16 @@ the same way before switching anything on.
   counts stays 16/21. On the August photo it removes the three leg boxes (25 → 22). Dropped boxes
   are drawn as thin orange "dup".
 
+### Folder counts and re-run cache (24 Nov)
+
+- `count_folder.py` remembers each counted photo (content fingerprint + settings fingerprint) in
+  `work/folder_count_cache.jsonl`. Tested on the 4 August photos: a second run took 1 s instead of
+  55 s with identical counts and pixel-identical boxed images; an interrupted run (cache cut
+  mid-line) reused 2 and counted 2; a renamed copy was recognised; changing tiles, the leg-box rule
+  or the gender cut-off changes the settings fingerprint, so everything is counted again.
+- Speed in performance mode: about 12–14 s per photo (stamp 2 s, people 6.5 s, male/female 3 s).
+  A 2 min/photo run on 24 Nov was the machine, not the code.
+
 ### Known issues
 
 - **Sample photo over-count:** on sample Class-7, 4×4 gives 33 against a true 31. An anatomy

@@ -188,6 +188,12 @@ total, male, female, unknown, faces, persons, confidence, link to the boxed imag
 page beside it to view the results. Both stay local. Avoid OneDrive "Add shortcut": the synced
 placeholders stalled and froze File Explorer; the tool skips any photo OneDrive hasn't downloaded.
 
+Re-runs are cheap: each counted photo is remembered in `work/folder_count_cache.jsonl` (counts and
+box positions only, no images), keyed by the file's contents and the settings. Running a folder
+again counts only new or changed photos (a renamed photo is still recognised), and an interrupted
+run picks up where it stopped. Changing any headcount setting or model counts everything again.
+Add `--recount` to ignore the cache.
+
 ## The report
 
 - **Photos**: one row per photo, with:

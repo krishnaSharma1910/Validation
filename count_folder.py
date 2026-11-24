@@ -6,13 +6,22 @@ Made for a SharePoint "Photos" folder downloaded as a ZIP and unzipped locally, 
 model counted, nothing to compare against. Everything runs locally; the tool only reads files from
 disk and never contacts SharePoint. OneDrive placeholders not yet downloaded are skipped, not opened.
 
+Re-runs are cheap: every counted photo is remembered in work/folder_count_cache.jsonl (counts and
+box positions only, no images), keyed by a fingerprint of the file's contents and by the settings
+used. Photos already counted with the same settings are taken from there (their boxed image is
+redrawn), so only new photos go through the models, and an interrupted run resumes. Changing any
+headcount setting or model makes every photo count again. --recount ignores the cache.
+
 Usage:
     python count_folder.py --folder "real data/Photos August"
     python count_folder.py --folder ... --out reports/my_counts.xlsx
+    python count_folder.py --folder ... --recount
 """
 
 import argparse
+import hashlib
 import html
+import json
 import logging
 import time
 from datetime import datetime
@@ -21,7 +30,10 @@ from pathlib import Path
 import openpyxl
 
 from check_photos import StampReader, _style, headcount_confidence, load_config, open_photo
-from headcount import HeadcountDetector
+from headcount import HeadcountDetector, HeadcountResult, Person
+
+CACHE_VERSION = 1  # bump when the counting code changes in a way the settings don't show
+PERSON_FIELDS = ("box", "source", "score", "face", "gender", "gender_score", "gender_reason")
 
 COLUMNS = ["Month folder", "School folder", "Image name", "Total count", "Male (estimate)",
            "Female (estimate)", "Gender unknown", "Faces", "Persons", "Count confidence", "Note",
@@ -42,6 +54,73 @@ def cloud_only(path: Path) -> bool:
     return bool(getattr(path.stat(), "st_file_attributes", 0) & CLOUD_ONLY)
 
 
+def settings_key(cfg: dict) -> str:
+    """Fingerprint of everything that changes a count: the headcount and OCR settings and the
+    model files (name and size). A cached count is reused only when this matches."""
+    hc = cfg["checks"]["headcount"]
+    models = Path(cfg["paths"]["models_dir"])
+    files = [hc["face_model"], hc["person_model"]] + ([hc["gender"]["model"]] if hc["gender"]["enabled"] else [])
+    sizes = {f: (models / f).stat().st_size if (models / f).is_file() else None for f in files}
+    blob = json.dumps({"v": CACHE_VERSION, "headcount": hc, "ocr": cfg.get("ocr"), "models": sizes},
+                      sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def _person_dict(p: Person) -> dict:
+    return {f: getattr(p, f) for f in PERSON_FIELDS}
+
+
+def _person(d: dict) -> Person:
+    d = dict(d)
+    d["box"] = tuple(d["box"])
+    d["face"] = tuple(d["face"]) if d["face"] else None
+    return Person(**d)
+
+
+def _plain(o):
+    """numpy numbers and arrays -> plain Python for JSON."""
+    return o.tolist() if hasattr(o, "tolist") else list(o)
+
+
+def _tuples(xs: list) -> list:
+    return [tuple(x) for x in xs]
+
+
+class CountCache:
+    """Append-only JSON-lines file in work/: one line per counted photo (the last line for a photo
+    wins), written straight after each photo so an interrupted run loses nothing."""
+
+    def __init__(self, path: Path, key: str):
+        self.path, self.key, self.entries = path, key, {}
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:  # a half-written last line after a crash
+                    continue
+                if e.get("settings") == key:
+                    self.entries[e["sha256"]] = e
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def get(self, sha: str) -> dict | None:
+        return self.entries.get(sha)
+
+    def put(self, sha: str, hc: HeadcountResult, exclude: list, stamp_found: bool) -> None:
+        e = {"sha256": sha, "settings": self.key, "counted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+             "faces": hc.faces, "bodies": hc.bodies, "ignored": hc.ignored, "exclude": exclude,
+             "people": [_person_dict(p) for p in hc.people], "nested": [_person_dict(p) for p in hc.nested],
+             "stamp_found": stamp_found}
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(e, default=_plain) + "\n")
+        self.entries[sha] = e
+
+    @staticmethod
+    def restore(e: dict) -> tuple[HeadcountResult, list]:
+        hc = HeadcountResult(_tuples(e["faces"]), _tuples(e["bodies"]), [_person(d) for d in e["people"]],
+                             _tuples(e["ignored"]), [_person(d) for d in e["nested"]])
+        return hc, _tuples(e["exclude"])
+
+
 def folders(photo: Path, root: Path) -> tuple[str, str]:
     """(month, school): the photo's parent is the school, the one above it (inside root) the month."""
     school = photo.parent.name
@@ -54,6 +133,9 @@ def main():
     ap.add_argument("--folder", type=Path, required=True, help="Folder to scan (subfolders included)")
     ap.add_argument("--config", default=Path(__file__).with_name("config.yaml"), type=Path)
     ap.add_argument("--out", type=Path, help="Output .xlsx (default reports/folder_counts_<folder>_<time>.xlsx)")
+    ap.add_argument("--recount", action="store_true", help="Count every photo again, ignoring the cache")
+    ap.add_argument("--cache", type=Path, default=Path("work/folder_count_cache.jsonl"),
+                    help="Cache file (gitignored work/ folder)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
@@ -71,7 +153,9 @@ def main():
     annotated_dir = out.parent / "annotated" / out.stem
     annotated_dir.mkdir(parents=True, exist_ok=True)
 
-    reader, det = StampReader(cfg), HeadcountDetector(cfg, cfg["paths"]["models_dir"])
+    reader, det = None, HeadcountDetector(cfg, cfg["paths"]["models_dir"])
+    cache = CountCache(args.cache, settings_key(cfg))
+    from_cache = 0
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Counts"
@@ -89,19 +173,31 @@ def main():
             logging.info("[%d/%d] %s: skipped, not downloaded by OneDrive yet", i, len(photos), path.name)
             continue
         try:
+            sha = hashlib.sha256(path.read_bytes()).hexdigest()
             img = open_photo(path)
         except Exception as e:  # unreadable, or a placeholder OneDrive could not fetch
             row[10] = f"Could not open image ({type(e).__name__})."
             ws.append(row)
             logging.info("[%d/%d] %s: could not open", i, len(photos), path.name)
             continue
-        st = reader.read(img)
-        exclude = det.exclude_rects(img.size, st.box)
-        hc = det.count(img, exclude)
+        hit = None if args.recount else cache.get(sha)
+        if hit:
+            hc, exclude = CountCache.restore(hit)
+            stamp_found = hit["stamp_found"]
+            from_cache += 1
+        else:
+            reader = reader or StampReader(cfg)
+            st = reader.read(img)
+            exclude = det.exclude_rects(img.size, st.box)
+            hc = det.count(img, exclude)
+            stamp_found = st.box is not None
+            cache.put(sha, hc, exclude, stamp_found)
         row[3:10] = [hc.combined_count, hc.gender_count("male"), hc.gender_count("female"),
                      hc.gender_count("unknown"), hc.face_count, hc.body_count, headcount_confidence(hc, cfg)]
-        if st.box is None:
-            row[10] = "No GPS stamp found (counted the whole image)."
+        notes = [] if stamp_found else ["No GPS stamp found (counted the whole image)."]
+        if hit:
+            notes.append(f"From cache (counted {hit['counted_at']} with the same settings).")
+        row[10] = " ".join(notes)
         ann = annotated_dir / f"{i:04d}_{path.stem}_annotated.jpg"
         det.annotate(img, hc, exclude, f"{path.name} | counted {hc.combined_count} | M {row[4]} F {row[5]} ? {row[6]}",
                      ann)
@@ -110,12 +206,14 @@ def main():
         cell = ws.cell(ws.max_row, len(COLUMNS), "open")
         cell.hyperlink = ann.relative_to(out.parent).as_posix()
         cell.style = "Hyperlink"
-        logging.info("[%d/%d] %s: %d people (M %d, F %d, ? %d)", i, len(photos), path.name, *row[3:7])
+        logging.info("[%d/%d] %s: %d people (M %d, F %d, ? %d)%s", i, len(photos), path.name, *row[3:7],
+                     " [cache]" if hit else "")
     _style(ws, WIDTHS)
 
     info = wb.create_sheet("About")
     secs = time.perf_counter() - started
-    for line in [("Folder", root.name), ("Photos", len(photos)), ("Run at", stamp),
+    for line in [("Folder", root.name), ("Photos", len(photos)), ("Taken from cache", from_cache),
+                 ("Run at", stamp),
                  ("Seconds", round(secs, 1)),
                  ("Note", "Counts are the model's own count of people in each image. Male/female are estimates; "
                           "'Gender unknown' means the model was not confident enough to say."),
@@ -125,7 +223,8 @@ def main():
     info.column_dimensions["B"].width = 90
     wb.save(out)
     page = write_html(rows, root.name, out, cfg)
-    logging.info("Wrote %s and %s (%d photos, %.0f s)", out.name, page.name, len(photos), secs)
+    logging.info("Wrote %s and %s (%d photos, %d from cache, %.0f s)", out.name, page.name, len(photos),
+                 from_cache, secs)
 
 
 def write_html(rows: list, folder_name: str, out: Path, cfg: dict) -> Path:
