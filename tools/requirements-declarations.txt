@@ -1,0 +1,5 @@
+# Only for tools/download_declarations.py (not needed by the checkers).
+# All Apache-2.0 / MIT.
+google-api-python-client==2.202.0
+google-auth==2.62.2
+google-auth-oauthlib==1.5.0
