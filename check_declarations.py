@@ -745,15 +745,24 @@ def apply_sarvam(ff: FormFile, data: dict) -> FormFile:
                                {"name": orig} if orig else {}))
         ff.lines.append((page, " ".join(cells.values())))
         ff.orig_lines.append(orig)
+    is_list = r.get("document_type") == "beneficiary_list" and ff.rows
+    signatory = ""
+    if not is_list:
+        # A letter: the person or two printed on it (usually the signing official) are not
+        # beneficiaries. Keep their names as text to search by name only; no rows, no phones.
+        signatory = " / ".join(fr.cells.get("name", "") for fr in ff.rows if fr.cells.get("name"))
+        ff.lines = [(pg, fr.cells["name"]) for fr in ff.rows for pg in [fr.page]
+                    if fr.cells.get("name")]
+        ff.rows = []
     ff.columns_found = sorted({c for fr in ff.rows for c in fr.cells})
-    ff.kind = "list" if ff.rows else "letter"
+    ff.kind = "list" if is_list else "letter"
     count = r.get("declared_count")
     try:
         count = int(count) if count not in (None, "") else None
     except (TypeError, ValueError):
         count = None
     ff.letter = {"date": str(r.get("letter_date") or "").strip(), "declared_count": count,
-                 "signatory": "", "signed": bool(r.get("signed"))}
+                 "signatory": signatory, "signed": bool(r.get("signed"))}
     ff.read_by, ff.skip_reason = "Sarvam", ""
     ff.handwritten = r.get("handwritten") if isinstance(r.get("handwritten"), bool) else None
     confs = [fr.confidence for fr in ff.rows if fr.confidence is not None]

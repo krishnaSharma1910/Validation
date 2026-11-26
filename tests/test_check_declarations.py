@@ -324,6 +324,19 @@ class SarvamTests(unittest.TestCase):
         found = " ".join(r for _, r in cd.file_findings(ff, 498, CFG))
         self.assertIn("declared count 499 differs from 498", found)
 
+    def test_letter_with_signing_official(self):
+        """A letter that prints one official's name and phone is still a letter; linked
+        rows are searched by name only, never matched on that phone."""
+        sv = cd.SarvamReader(sarvam_cfg(), self.dir, client=FakeSarvam(
+            {"document_type": "letter", "declared_count": 3, "signed": True,
+             "rows": [{"name_english": "Officer Testname", "phone": ph(7)}]}))
+        ff = self.telugu_form()
+        sv.read(ff, self.pdf)
+        self.assertEqual((ff.kind, len(ff.rows), ff.letter["signatory"]),
+                         ("letter", 0, "Officer Testname"))
+        res = cd.match_rows([xrow(5, "Asha Testname", ph(7))], ff, sarvam_cfg(), TODAY)
+        self.assertEqual(res[0].status, "Letter only")
+
     def test_limit_and_off(self):
         fake = FakeSarvam(self.LIST)
         sv = cd.SarvamReader(sarvam_cfg(), self.dir, limit=0, client=fake)
