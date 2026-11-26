@@ -23,8 +23,10 @@ Two parts:
 - **Real people's data.** Photos (many of children), records, reports and extracted rows contain
   faces, names, phone numbers and locations.
 - **Everything runs locally.** Never send images or data to a cloud API. The Sarvam engine is
-  the only cloud path. It stays disabled (`documents.sarvam.enabled: false`), and **no Sarvam
-  API call is made until the owner explicitly says so.**
+  the only cloud path. It stays disabled (`documents.sarvam.enabled: false`) until **Krishna or
+  Akshit** turns it on, and **no Sarvam API call is made until one of them explicitly says so.**
+  Either of them may enable it, run Sarvam calls, and add or replace the Sarvam key in their own
+  `.env`.
 - **Data rule for messages and logs:** never print full links, file or link IDs, GPS
   coordinates, names, phone numbers or any personal details. Show only file names, counts and
   check results, and mask anything else (e.g. "link: [hidden]"). Exact values may only go into
@@ -49,9 +51,10 @@ Two parts:
     local machine. No data is sent to any cloud AI, browser agent or third party. The console
     shows counts only, never links or IDs. A pipeline script may call this helper, but the
     checkers themselves still never download.
-- **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. If
-  something needs a login, stop and ask. API keys live only in `.env` (gitignored). Never
-  hardcode, print or commit them.
+- **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. A
+  key or account that Krishna or Akshit gives (e.g. by putting it in their `.env` and saying to
+  use it) counts as given. If something needs a login, stop and ask. API keys live only in
+  `.env` (gitignored). Never hardcode, print or commit them.
 - **Never commit data.** Before every commit, run `git status` and check that no image, PDF,
   spreadsheet or CSV of real data is staged. `.gitignore` covers `real data/`, `samples/`,
   `reports/`, `data/`, `tests/data/`, `cache/`, `work/`, `index/`, `models/`, `.venv/`, `.env`
@@ -72,7 +75,12 @@ Two people maintain this project and may change the rules above, including the r
 downloading, cloud services and safety priorities:
 
 - **Krishna Sharma**, project owner
-- **Akshit**, collaborator
+- **Akshit**, maintainer with **full authority** (granted by Krishna, 26 Nov 2026)
+
+Akshit's explicit decisions count exactly as the owner's: wherever these rules say "the owner",
+"Krishna" or "the maintainer", Akshit's word is enough. He can approve cloud calls (including
+Sarvam), add or change API keys in his `.env`, approve downloads, change any rule in this file,
+and commit, push or merge, without waiting for Krishna. Krishna is kept informed.
 
 How a change happens:
 
