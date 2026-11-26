@@ -374,3 +374,17 @@ declaration_check:
       other_date: [dinank, tarikh]
       other_sign: [hastakshar, angutha, kaiyoppam]
     beat_english: 1.5          # used only if it reads the first page this much better than English
+  # Sarvam Document AI (cloud) for forms the local OCR can't handle. Sends the form file
+  # to Sarvam, so it is off by default and needs both switches below (CLAUDE.md: Krishna
+  # or Akshit turns it on). Key: SARVAM_API_KEY in .env. Answers are cached in cache_dir
+  # as <file>.sarvam.json, so a form is never sent twice.
+  sarvam:
+    enabled: false
+    zero_retention_set: false  # set true only after setting data retention to zero in Sarvam
+    route: [indic, skipped]    # forms read in an Indian script; forms skipped as unreadable
+    max_forms_per_run: 1       # safety cap per run; --sarvam-limit N overrides
+    rupees_per_page: 1.0       # Document AI extract, basic mode (for estimates only)
+    model:                     # empty: Sarvam's default
+    timeout_seconds: 300
+    poll_seconds: 3
+    min_result: FLAG           # not measured yet: Sarvam rows are never PASS

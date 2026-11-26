@@ -232,6 +232,136 @@ class ReportTests(unittest.TestCase):
             wb.close()
 
 
+class FakeSarvam:
+    """Stands in for sarvamai.SarvamAI: records calls, returns a canned answer."""
+
+    def __init__(self, result=None, status="completed", error=None):
+        from types import SimpleNamespace as NS
+        self.calls, self.sent_names = 0, []
+        outer = self
+
+        class DocAi:
+            def extract(self, file, schema, output_format, **kw):
+                outer.calls += 1
+                outer.sent_names.append(file[0][0])
+                assert '"rows"' in schema and output_format == "json"
+                if error:
+                    raise error
+                return NS(job_id="job1")
+
+            def get_status(self, job_id):
+                return NS(status=status, usage=NS(pages_succeeded=1, pages_processed=1))
+
+            def get_results(self, job_id, format):
+                return NS(result=result or {}, annotations={
+                    "rows": [{"name_english": {"confidence": 0.91}}]})
+        self.doc_ai = DocAi()
+
+
+def sarvam_cfg(**over):
+    c = copy.deepcopy(CFG)
+    c["sarvam"].update({"enabled": True, "zero_retention_set": True, "poll_seconds": 0,
+                        **over})
+    return c
+
+
+class SarvamTests(unittest.TestCase):
+    LIST = {"document_type": "beneficiary_list", "language": "Telugu", "handwritten": True,
+            "rows": [{"name_english": "Asha Testname", "name_original": "ఆశా",
+                      "phone": "", "scheme": "Pension Scheme"},
+                     {"name_english": "", "phone": ""}]}         # unreadable row: dropped
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.pdf = self.dir / "SYNTH1.pdf"
+        self.pdf.write_bytes(b"%PDF-1.4 synthetic")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def telugu_form(self):
+        ff = form(kind="letter", lines=[(1, "some transliterated text")])
+        ff.script, ff.pages = "telugu", 1
+        return ff
+
+    def test_routing(self):
+        ff = self.telugu_form()
+        self.assertTrue(cd.wants_sarvam(ff, CFG))
+        self.assertFalse(cd.wants_sarvam(form(rows=[frow(1, "A B")]), CFG))   # English list
+        skipped = form(kind="skipped")
+        self.assertTrue(cd.wants_sarvam(skipped, CFG))
+        self.assertFalse(cd.wants_sarvam(form(kind="not_downloaded"), CFG))
+
+    def test_read_match_and_cache(self):
+        fake = FakeSarvam(self.LIST)
+        cfg = sarvam_cfg()
+        sv = cd.SarvamReader(cfg, self.dir, client=fake)
+        ff = self.telugu_form()
+        self.assertTrue(sv.read(ff, self.pdf))
+        self.assertEqual((ff.kind, ff.read_by, len(ff.rows), ff.handwritten),
+                         ("list", "Sarvam", 1, True))
+        self.assertEqual(ff.rows[0].original["name"], "ఆశా")
+        self.assertEqual(ff.rows[0].confidence, 0.91)
+        self.assertEqual(fake.sent_names, ["form.pdf"])        # local file name not sent
+        res = cd.match_rows([xrow(5, "Asha Testname")], ff, cfg, TODAY)
+        self.assertEqual((res[0].status, res[0].result), ("Found", "FLAG"))   # never PASS
+        self.assertIn("read by Sarvam", " ".join(res[0].reasons))
+        # second run: from the cache, not sent again
+        sv2 = cd.SarvamReader(cfg, self.dir, client=fake)
+        self.assertTrue(sv2.read(self.telugu_form(), self.pdf))
+        self.assertEqual((fake.calls, sv2.cached, sv2.sent), (1, 1, 0))
+
+    def test_letter_fields(self):
+        sv = cd.SarvamReader(sarvam_cfg(), self.dir, client=FakeSarvam(
+            {"document_type": "letter", "declared_count": "499", "letter_date": "05.08.2026",
+             "signed": True, "rows": []}))
+        ff = self.telugu_form()
+        sv.read(ff, self.pdf)
+        self.assertEqual(ff.kind, "letter")
+        self.assertEqual((ff.letter["declared_count"], ff.letter["date"], ff.letter["signed"]),
+                         (499, "05.08.2026", True))
+        found = " ".join(r for _, r in cd.file_findings(ff, 498, CFG))
+        self.assertIn("declared count 499 differs from 498", found)
+
+    def test_limit_and_off(self):
+        fake = FakeSarvam(self.LIST)
+        sv = cd.SarvamReader(sarvam_cfg(), self.dir, limit=0, client=fake)
+        ff = self.telugu_form()
+        self.assertFalse(sv.read(ff, self.pdf))
+        self.assertEqual((fake.calls, sv.held, ff.read_by), (0, 1, "RapidOCR"))
+        off = cd.SarvamReader(sarvam_cfg(zero_retention_set=False), self.dir)
+        self.assertFalse(off.read(self.telugu_form(), self.pdf))
+        self.assertIn("off", off.stopped)
+
+    def test_out_of_credit_stops(self):
+        err = Exception("payment required")
+        err.status_code = 402
+        fake = FakeSarvam(error=err)
+        sv = cd.SarvamReader(sarvam_cfg(), self.dir, limit=5, client=fake)
+        a, b = self.telugu_form(), self.telugu_form()
+        self.assertFalse(sv.read(a, self.pdf))
+        self.assertFalse(sv.read(b, self.dir / "other.pdf"))
+        self.assertEqual((fake.calls, sv.failed, sv.stopped), (1, 1, "out of Sarvam credit"))
+        self.assertIn("local reading kept", " ".join(a.notes))
+        self.assertFalse(any(self.dir.glob("*.sarvam.json")))
+
+    def test_report_and_summary(self):
+        import openpyxl
+        sv = cd.SarvamReader(sarvam_cfg(), self.dir, client=FakeSarvam(self.LIST))
+        ff = self.telugu_form()
+        sv.read(ff, self.pdf)
+        res = cd.match_rows([xrow(5, "Asha Testname")], ff, sarvam_cfg(), TODAY)
+        summary = dict(cd.summarise({1: ff}, res, sarvam_cfg(), sv))
+        self.assertEqual(summary["Forms read by: Sarvam"], 1)
+        self.assertEqual(summary["Sarvam: forms sent this run"], 1)
+        out = cd.write_report({1: ff}, res, CFG, self.dir / "r.xlsx", list(summary.items()))
+        wb = openpyxl.load_workbook(out)
+        head = [c.value for c in wb["Forms"][1]]
+        self.assertEqual(wb["Forms"].cell(2, head.index("Read by") + 1).value, "Sarvam")
+        wb.close()
+
+
 class TranslitTests(unittest.TestCase):
     def test_scripts(self):
         import translit as t

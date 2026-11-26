@@ -484,6 +484,27 @@ names can be compared with the Excel. The report shows each value both ways, e.g
 English spelling needs checking by eye. Forms that read well in no script are skipped as
 probably handwritten. There is no Malayalam or Bengali model.
 
+**Sarvam (cloud, off by default).** Forms read in an Indian script, or skipped as unreadable,
+can be read by Sarvam Document AI instead (`declaration_check.sarvam`). It returns each person's
+name in English letters and in its own script, plus phone, scheme and DOB. For letters it returns
+the date, the declared count and whether the letter is signed. This sends the form file (under a
+neutral name) to Sarvam, so it runs only when both `enabled` and `zero_retention_set` are true.
+Turn on `zero_retention_set` only after setting data retention to zero in the Sarvam workspace.
+The key goes in `.env` as `SARVAM_API_KEY`.
+
+```
+python check_declarations.py --sarvam-dry-run      # forms, pages and cost; sends nothing
+python check_declarations.py --sarvam-limit 1      # send at most 1 form this run
+```
+
+- Each answer is cached as `cache\declarations\<file>.sarvam.json`, so a form is never paid for
+  twice.
+- Each run sends at most `max_forms_per_run` forms (default 1).
+- If credit runs out (HTTP 402) or the key is refused, sending stops and the local reading is
+  kept.
+- Sarvam rows are never better than FLAG (`sarvam.min_result`), and the report's *Read by*
+  column shows which forms Sarvam read.
+
 OCR results are cached in `cache\declarations\`, so re-runs only redo matching.
 
 Each Excel row linked to the form is then looked for in it:

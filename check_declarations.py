@@ -90,6 +90,8 @@ class FormFile:
     script: str = "english"        # english, or the Indian script it was read in (devanagari, tamil, ...)
     skip_reason: str = ""
     orig_lines: list = field(default_factory=list)    # lines in their own script (Indian-script forms)
+    read_by: str = "RapidOCR"      # RapidOCR (local) or Sarvam (cloud, declaration_check.sarvam)
+    handwritten: bool | None = None                   # as reported by Sarvam
 
 
 @dataclass
@@ -550,6 +552,218 @@ class Reader:
         return ff
 
 
+# ================================================================ Sarvam (cloud)
+
+_TEXT = {"type": "string"}
+SARVAM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "document_type": {**_TEXT, "enum": ["beneficiary_list", "letter", "other"],
+                          "description": "beneficiary_list if the document lists people one "
+                                         "per row or line; letter if it is a letter or "
+                                         "certificate without such a list; other otherwise"},
+        "language": {**_TEXT, "description": "Main language of the document, e.g. Telugu"},
+        "handwritten": {"type": "boolean",
+                        "description": "true if the names or values are handwritten"},
+        "letter_date": {**_TEXT, "description": "Date of the letter exactly as written. Empty "
+                                                "if none or not legible."},
+        "declared_count": {"type": "integer",
+                           "description": "Number of beneficiaries the document states in its "
+                                          "text, if it states one"},
+        "panchayat": {**_TEXT, "description": "Gram panchayat or village named on the document, "
+                                              "in English letters"},
+        "signed": {"type": "boolean",
+                   "description": "true if a signature or an official stamp is present"},
+        "rows": {"type": "array",
+                 "description": "Every person listed on the document, in order. Empty if the "
+                                "document lists nobody.",
+                 "items": {"type": "object", "properties": {
+                     "name_english": {**_TEXT, "description":
+                                      "The person's name spelled in English (Latin) letters: "
+                                      "transliterated, never translated. Empty if not legible; "
+                                      "do not guess."},
+                     "name_original": {**_TEXT, "description":
+                                       "The person's name exactly as written, in its original "
+                                       "script"},
+                     "phone": {**_TEXT, "description": "Mobile number digits as written. Empty "
+                                                       "if none or not legible."},
+                     "scheme": {**_TEXT, "description": "Government scheme or service named for "
+                                                        "this person, in English"},
+                     "dob": {**_TEXT, "description": "Date of birth as written. Empty if none."},
+                 }}},
+    },
+}
+SARVAM_TERMINAL = ("completed", "partially_completed", "failed", "rejected")
+
+
+class SarvamStop(Exception):
+    """Sending must stop for this run (no credit, no key, not allowed)."""
+
+
+def wants_sarvam(ff: FormFile, cfg: dict) -> bool:
+    """Should this form be read by Sarvam? Only forms the local OCR can't handle:
+    read in an Indian script, or skipped as unreadable / probably handwritten."""
+    route = cfg["sarvam"]["route"]
+    if ff.kind in ("list", "letter") and ff.script != "english":
+        return "indic" in route
+    return ff.kind in ("skipped", "unreadable") and "skipped" in route
+
+
+class SarvamReader:
+    """Reads a declaration form with Sarvam Document AI. This sends the file to
+    Sarvam's cloud, so it is used only when declaration_check.sarvam.enabled and
+    zero_retention_set are both true. Every answer is cached locally (gitignored),
+    so a form is never sent twice. Nothing it reads is printed."""
+
+    def __init__(self, cfg: dict, cache_dir: Path, limit: int | None = None, client=None):
+        self.cfg, self.scfg = cfg, cfg["sarvam"]
+        self.cache_dir = cache_dir
+        self.limit = self.scfg["max_forms_per_run"] if limit is None else limit
+        self._client = client
+        self.sent = self.cached = self.failed = self.held = self.pages = 0
+        self.stopped = ""             # why sending stopped for this run, if it did
+
+    def cache_path(self, path: Path) -> Path:
+        return self.cache_dir / f"{path.stem}.sarvam.json"
+
+    def client(self):
+        if self._client is None:
+            if not (self.scfg.get("enabled") and self.scfg.get("zero_retention_set")):
+                raise SarvamStop("Sarvam is off (declaration_check.sarvam.enabled and "
+                                 "zero_retention_set must both be true)")
+            from doc_extract import _load_env_key
+            key = _load_env_key("SARVAM_API_KEY")
+            if not key:
+                raise SarvamStop("SARVAM_API_KEY is empty in .env")
+            from sarvamai import SarvamAI
+            self._client = SarvamAI(api_subscription_key=key)
+        return self._client
+
+    def fetch(self, path: Path) -> dict:
+        """One extract job: upload, wait, fetch. Returns the plain result to cache."""
+        c = self.client()
+        mime = {".pdf": "application/pdf", ".png": "image/png"}.get(path.suffix.lower(),
+                                                                   "image/jpeg")
+        kw = {"schema": json.dumps(SARVAM_SCHEMA), "output_format": "json"}
+        if self.scfg.get("model"):
+            kw["model"] = self.scfg["model"]
+        with open(path, "rb") as fh:
+            job = c.doc_ai.extract(file=[(f"form{path.suffix.lower()}", fh, mime)], **kw)
+        deadline = time.monotonic() + self.scfg["timeout_seconds"]
+        while True:
+            st = c.doc_ai.get_status(job_id=job.job_id)
+            if st.status in SARVAM_TERMINAL:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"job still {st.status}")
+            time.sleep(self.scfg["poll_seconds"])
+        usage = getattr(st, "usage", None)
+        pages = (getattr(usage, "pages_succeeded", None) or getattr(usage, "pages_processed", None)
+                 or 0) if usage else 0
+        if st.status in ("failed", "rejected"):
+            raise RuntimeError(f"job {st.status}")
+        res = c.doc_ai.get_results(job_id=job.job_id, format="json")
+        result = getattr(res, "result", None)
+        if isinstance(result, str):
+            result = json.loads(result)
+        return {"status": st.status, "pages": pages, "result": result or {},
+                "annotations": getattr(res, "annotations", None) or {},
+                "schema_version": 1, "fetched": datetime.now().isoformat(timespec="seconds")}
+
+    def read(self, ff: FormFile, path: Path, use_cache: bool = True) -> bool:
+        """Replace the local reading of `ff` with Sarvam's. False (local reading kept,
+        reason in ff.notes) when it wasn't sent or failed."""
+        cp = self.cache_path(path)
+        if use_cache and cp.is_file():
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            self.cached += 1
+        else:
+            if self.stopped:
+                self.held += 1
+                ff.notes.append(f"Sarvam: not sent ({self.stopped})")
+                return False
+            if self.sent >= self.limit:
+                self.held += 1
+                ff.notes.append(f"Sarvam: not sent (limit of {self.limit} forms per run)")
+                return False
+            try:
+                data = self.fetch(path)
+            except SarvamStop as exc:
+                self.stopped = str(exc)
+                self.held += 1
+                ff.notes.append(f"Sarvam: not sent ({exc})")
+                return False
+            except Exception as exc:              # never echo: may hold a path or a value
+                self.failed += 1
+                if getattr(exc, "status_code", None) == 402:
+                    self.stopped = "out of Sarvam credit"
+                elif getattr(exc, "status_code", None) in (401, 403):
+                    self.stopped = "Sarvam refused the key"
+                ff.notes.append(f"Sarvam failed ({type(exc).__name__}"
+                                + (f" {exc.status_code}" if getattr(exc, "status_code", None)
+                                   else "") + "): local reading kept")
+                return False
+            self.sent += 1
+            self.pages += data.get("pages") or 0
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        apply_sarvam(ff, data)
+        return True
+
+
+def _confidence(ann, *keys):
+    """Confidence for one value from Sarvam's annotations (same shape as the result)."""
+    for k in keys:
+        if isinstance(ann, dict):
+            ann = ann.get(k)
+        elif isinstance(ann, list) and isinstance(k, int) and k < len(ann):
+            ann = ann[k]
+        else:
+            return None
+    c = ann.get("confidence") if isinstance(ann, dict) else None
+    return round(float(c), 3) if isinstance(c, (int, float)) else None
+
+
+def apply_sarvam(ff: FormFile, data: dict) -> FormFile:
+    """Turn a cached Sarvam answer into the form's rows, exactly as read."""
+    r = data.get("result") or {}
+    ann = data.get("annotations") or {}
+    page = 1 if ff.pages <= 1 else 0          # Sarvam doesn't say which page a row is on
+    ff.rows, ff.lines, ff.orig_lines, ff.line_mode = [], [], [], False
+    for i, row in enumerate(r.get("rows") or []):
+        if not isinstance(row, dict):
+            continue
+        cells = {c: str(row.get(k) or "").strip() for c, k in
+                 (("name", "name_english"), ("phone", "phone"), ("scheme", "scheme"),
+                  ("dob", "dob"))}
+        cells = {c: v for c, v in cells.items() if v}
+        if not (cells.get("name") or cells.get("phone")):
+            continue
+        orig = str(row.get("name_original") or "").strip()
+        n = len(ff.rows) + 1
+        ff.rows.append(FormRow(page, cells, _confidence(ann, "rows", i, "name_english"), n,
+                               {"name": orig} if orig else {}))
+        ff.lines.append((page, " ".join(cells.values())))
+        ff.orig_lines.append(orig)
+    ff.columns_found = sorted({c for fr in ff.rows for c in fr.cells})
+    ff.kind = "list" if ff.rows else "letter"
+    count = r.get("declared_count")
+    try:
+        count = int(count) if count not in (None, "") else None
+    except (TypeError, ValueError):
+        count = None
+    ff.letter = {"date": str(r.get("letter_date") or "").strip(), "declared_count": count,
+                 "signatory": "", "signed": bool(r.get("signed"))}
+    ff.read_by, ff.skip_reason = "Sarvam", ""
+    ff.handwritten = r.get("handwritten") if isinstance(r.get("handwritten"), bool) else None
+    confs = [fr.confidence for fr in ff.rows if fr.confidence is not None]
+    ff.mean_confidence = round(statistics.mean(confs), 3) if confs else None
+    ff.notes.append(f"read by Sarvam ({data.get('status', '?')}): "
+                    f"{r.get('document_type') or 'type not given'}, {len(ff.rows)} people listed"
+                    + (", handwritten" if ff.handwritten else ""))
+    return ff
+
+
 def share(rx: re.Pattern, text: str) -> float:
     chars = [ch for ch in text if not ch.isspace()]
     return sum(bool(rx.match(ch)) for ch in chars) / len(chars) if chars else 0.0
@@ -789,7 +1003,11 @@ def match_rows(excel_rows: list[ExcelRow], ff: FormFile, cfg: dict,
             rr.reasons.append("name not found in this form"
                               + (f" (closest similarity {rr.name_score:.2f})"
                                  if rr.name_score else ""))
-        if ff.script != "english":
+        if ff.read_by == "Sarvam":
+            # Cloud reading not measured yet: never PASS.
+            rr.result = worst(rr.result, cfg["sarvam"]["min_result"])
+            rr.reasons.append("read by Sarvam (cloud AI): check by eye")
+        elif ff.script != "english":
             # Indian-script reading and transliteration are not measured yet: never PASS.
             rr.result = worst(rr.result, cfg["indic"]["min_result"])
             rr.reasons.append(f"read in {ff.script} and transliterated: check by eye")
@@ -984,9 +1202,12 @@ def load_files(files_csv: Path, base: Path) -> dict[int, FormFile]:
 
 
 def run_check(dcfg: dict, check_cfg: dict, base: Path, limit: int | None = None,
-              use_cache: bool = True, progress=None, today: date | None = None):
+              use_cache: bool = True, progress=None, today: date | None = None,
+              sarvam: SarvamReader | None = None, sarvam_plan: list | None = None):
     """Read the forms and match the Excel rows. Returns (files, results).
-    `progress(i, n, kind)` is called per form (the CLI prints it; counts only)."""
+    `progress(i, n, kind)` is called per form (the CLI prints it; counts only).
+    Forms the local OCR can't handle go to `sarvam` if given; with `sarvam_plan`
+    (a dry run) they are only collected there and nothing is sent."""
     files = load_files(base / dcfg["mapping_csv"], base)
     excel = load_excel_rows(base / dcfg["rows_csv"], base, check_cfg["excel_fields"])
     by_file: dict[str, list[ExcelRow]] = defaultdict(list)
@@ -1013,8 +1234,13 @@ def run_check(dcfg: dict, check_cfg: dict, base: Path, limit: int | None = None,
                 ff.kind = "unreadable"
                 ff.notes.append(f"could not read the file ({type(exc).__name__})")
             done += 1
+            if wants_sarvam(ff, check_cfg):
+                if sarvam_plan is not None:
+                    sarvam_plan.append((ff, path))
+                elif sarvam is not None:
+                    sarvam.read(ff, path, use_cache)
         if progress:
-            progress(n, len(todo), ff.kind)
+            progress(n, len(todo), ff.kind + (" (Sarvam)" if ff.read_by == "Sarvam" else ""))
     results: list[RowResult] = []
     for ff in files.values():
         results += match_rows(by_file.get(ff.file_id, []), ff, check_cfg, today)
@@ -1100,8 +1326,8 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
     linked = Counter(r.file_index for r in results)
     found = Counter(r.file_index for r in results if r.status in MATCHED)
     ws = wb.create_sheet("Forms")
-    ws.append(["Form #", "Local file", "Download status", "Form type", "Script", "Pages",
-               "Rotations",
+    ws.append(["Form #", "Local file", "Download status", "Form type", "Script", "Read by",
+               "Handwritten", "Pages", "Rotations",
                "Columns found", "Rows read", "Excel rows linked", "Excel rows found",
                "Mean OCR confidence", "Letter date", "Declared count", "Signatory (as read)",
                "Result", "Findings / notes"])
@@ -1111,6 +1337,8 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
         ws.append([ff.index, Path(ff.local_file).name if ff.local_file else "",
                    ff.download_status, ff.kind,
                    ff.script if ff.kind not in ("not_downloaded", "not_checked") else "",
+                   ff.read_by if ff.kind not in ("not_downloaded", "not_checked") else "",
+                   {True: "yes", False: "no"}.get(ff.handwritten, ""),
                    ff.pages,
                    ", ".join(str(r) for r in ff.rotations if r) or "",
                    ", ".join(c for c in ff.columns_found if not c.startswith("other_")),
@@ -1121,8 +1349,8 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
                    worst(*(r for r, _ in fnd)) if fnd else (PASS if ff.kind == "list" else ""),
                    "\n".join([r for _, r in fnd] + ([ff.skip_reason] if ff.skip_reason else [])
                              + ff.notes)])
-    _style(ws, {1: 7, 2: 40, 3: 14, 4: 12, 5: 11, 6: 6, 7: 9, 8: 24, 9: 8, 10: 9, 11: 9,
-                12: 10, 13: 12, 14: 9, 15: 30, 16: 8, 17: 60})
+    _style(ws, {1: 7, 2: 40, 3: 14, 4: 12, 5: 11, 6: 10, 7: 9, 8: 6, 9: 9, 10: 24, 11: 8,
+                12: 9, 13: 9, 14: 10, 15: 12, 16: 9, 17: 30, 18: 8, 19: 60})
 
     ws = wb.create_sheet("Form rows (as read)")
     used = defaultdict(list)
@@ -1132,12 +1360,12 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
                 f"{rr.excel.workbook} row {rr.excel.row}")
     cols = [c for c in cfg["form_columns"]]
     ws.append(["Form #", "Form row", "Page", *cols, "Lowest OCR confidence",
-               "Matched to Excel row(s)", "Script", "As written (own script)"])
+               "Matched to Excel row(s)", "Script", "Read by", "As written (own script)"])
     for ff in files.values():
         for fr in ff.rows:
             ws.append([ff.index, fr.number, fr.page, *[fr.cells.get(c, "") for c in cols],
                        fr.confidence, ", ".join(used.get((ff.index, fr.number), [])),
-                       ff.script, " | ".join(f"{c}: {t}" for c, t in fr.original.items()
+                       ff.script, ff.read_by, " | ".join(f"{c}: {t}" for c, t in fr.original.items()
                                              if t and not c.startswith("other_"))])
     _style(ws, {1: 7, 2: 8, 3: 6, **{4 + i: 18 for i in range(len(cols))}})
 
@@ -1163,7 +1391,8 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
     return out
 
 
-def summarise(files: dict[int, FormFile], results: list[RowResult], cfg: dict) -> list:
+def summarise(files: dict[int, FormFile], results: list[RowResult], cfg: dict,
+              sarvam: SarvamReader | None = None) -> list:
     kinds = Counter(ff.kind for ff in files.values())
     st = Counter(r.status for r in results)
     res = Counter(r.result for r in results)
@@ -1174,6 +1403,18 @@ def summarise(files: dict[int, FormFile], results: list[RowResult], cfg: dict) -
     out += [(f"Forms: {k.replace('_', ' ')}", v) for k, v in sorted(kinds.items())]
     scripts = Counter(ff.script for ff in files.values() if ff.kind in ("list", "letter"))
     out += [(f"Forms read in: {k}", v) for k, v in sorted(scripts.items())]
+    out += [(f"Forms read by: {k}", v) for k, v in sorted(Counter(
+        ff.read_by for ff in files.values() if ff.kind in ("list", "letter")).items())]
+    if sarvam is not None:
+        rate = cfg["sarvam"]["rupees_per_page"]
+        out += [("Sarvam: forms sent this run", sarvam.sent),
+                ("Sarvam: pages billed this run (estimate Rs)",
+                 f"{sarvam.pages} (about Rs {sarvam.pages * rate:.2f})"),
+                ("Sarvam: forms from cache (no cost)", sarvam.cached),
+                ("Sarvam: forms not sent (limit or stopped)", sarvam.held),
+                ("Sarvam: forms failed (local reading kept)", sarvam.failed)]
+        if sarvam.stopped:
+            out += [("Sarvam: stopped because", sarvam.stopped)]
     skips = Counter(ff.skip_reason.split(":")[0].split(" (")[0] or "other"
                     for ff in files.values() if ff.kind in ("skipped", "unreadable"))
     out += [(f"Skipped: {k}", v) for k, v in sorted(skips.items())]
@@ -1194,18 +1435,45 @@ def main(argv=None) -> int:
     ap.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     ap.add_argument("--limit", type=int, metavar="N", help="read at most N forms")
     ap.add_argument("--no-cache", action="store_true", help="re-run OCR on every form")
+    ap.add_argument("--sarvam-dry-run", action="store_true",
+                    help="list how many forms and pages would go to Sarvam, with the cost; "
+                         "sends nothing")
+    ap.add_argument("--sarvam-limit", type=int, metavar="N",
+                    help="send at most N forms to Sarvam this run "
+                         "(default declaration_check.sarvam.max_forms_per_run)")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     base = args.config.resolve().parent
     dcfg, ccfg = cfg["declarations"], cfg["declaration_check"]
+    scfg = ccfg["sarvam"]
     t0 = time.time()
 
     def progress(i, n, kind):
         print(f"[{i}/{n}] {kind}", flush=True)
 
+    sarvam, plan = None, None
+    if args.sarvam_dry_run:
+        plan = []
+    elif scfg.get("enabled"):
+        if not scfg.get("zero_retention_set"):
+            print("Sarvam is enabled but declaration_check.sarvam.zero_retention_set is false: "
+                  "set data retention to zero in the Sarvam workspace first. Nothing was sent.")
+            return 2
+        sarvam = SarvamReader(ccfg, base / ccfg["cache_dir"], args.sarvam_limit)
     files, results = run_check(dcfg, ccfg, base, args.limit, not args.no_cache,
-                               progress=progress)
-    summary = summarise(files, results, ccfg)
+                               progress=progress, sarvam=sarvam, sarvam_plan=plan)
+    if plan is not None:
+        cache = SarvamReader(ccfg, base / ccfg["cache_dir"], 0)
+        cached = sum(cache.cache_path(p).is_file() for _, p in plan)
+        pages = sum(max(1, ff.pages) for ff, p in plan if not cache.cache_path(p).is_file())
+        limit = scfg["max_forms_per_run"] if args.sarvam_limit is None else args.sarvam_limit
+        print(f"Sarvam dry run (nothing sent): {len(plan)} forms would go to Sarvam, "
+              f"{cached} already cached, {len(plan) - cached} to send "
+              f"({pages} pages, about Rs {pages * scfg['rupees_per_page']:.2f}). "
+              f"Per-run limit: {limit} forms. Sarvam is "
+              + ("on." if scfg.get("enabled") and scfg.get("zero_retention_set") else "off."))
+        return 0
+    summary = summarise(files, results, ccfg, sarvam)
     out = base / ccfg["reports_dir"] / f"declarations_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
     write_report(files, results, ccfg, out, summary)
     for k, v in summary[1:]:
