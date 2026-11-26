@@ -56,6 +56,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(cd.norm_phone(f"+91 {ph(1)[:5]} {ph(1)[5:]}"), ph(1))
         self.assertEqual(cd.norm_phone(float(ph(2))), ph(2))
         self.assertEqual(cd.norm_phone("12345"), "")
+        self.assertEqual(cd.norm_phone(f"2 {ph(3)} pension"), ph(3))   # serial no. not glued on
         self.assertEqual(cd.norm_phone(f"{ph(1)} / {ph(2)}"), "")       # two numbers: unclear
 
     def test_names(self):
@@ -170,6 +171,15 @@ class MatchTests(unittest.TestCase):
         self.assertTrue(any("column labels corrected" in n for n in ff.notes))
         self.assertEqual(res[0].form_row.cells["name"], "Asha Testname")   # text unchanged
 
+    def test_letter_text_searched(self):
+        ff = form(kind="letter", lines=[(1, "I Asha Testname declare that I received the benefit"),
+                                        (1, f"Mobile {ph(77)}")])
+        res = cd.match_rows([xrow(1, "Asha Testname"), xrow(2, "Kiran Nobody", ph(77)),
+                             xrow(3, "Ravi Absent", ph(78))], ff, CFG, TODAY)
+        self.assertEqual([r.status for r in res], ["Found in text, not in a table row"] * 2
+                         + ["Letter only"])
+        self.assertTrue(all(r.result == "FLAG" for r in res))
+
     def test_found_in_different_file(self):
         other = form(2, rows=[frow(1, "Kiran Elsewhere", ph(7), "Pension Scheme")])
         res = cd.match_rows([xrow(30, "Kiran Elsewhere", ph(7))], self.ff, CFG, TODAY)
@@ -220,6 +230,28 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(wb["Needs human check"].max_row, 3)
             self.assertEqual(wb["Dead links"].max_row, 2)
             wb.close()
+
+
+class TranslitTests(unittest.TestCase):
+    def test_scripts(self):
+        import translit as t
+        cases = {"राम कुमार शर्मा": "ram kumar sharma",     # Hindi: silent final a
+                 "कमला देवी": "kamla devi",                 # silent medial a
+                 "संपर्क": "sampark",                      # nasal before p
+                 "लाभार्थी का नाम": "labharthi ka nam",
+                 "९००": "900",
+                 "முருகன்": "murugan",                    # Tamil
+                 "செல்வி": "selvi",
+                 "முத்து": "muttu",
+                 "రాజేష్": "rajesh",                      # Telugu
+                 "పథకం": "pathakam",
+                 "ಲಕ್ಷ್ಮಿ": "lakshmi",                      # Kannada
+                 "ലക്ഷ്മി": "lakshmi",                     # Malayalam (no OCR model yet)
+                 "Mixed राम 12": "Mixed ram 12"}
+        for src, want in cases.items():
+            self.assertEqual(t.to_latin(src), want, src)
+        self.assertEqual(t.script_of("க"), "tamil")
+        self.assertGreater(t.script_share("राम 1", "devanagari"), 0.7)
 
 
 class EvaluateTests(unittest.TestCase):
@@ -297,6 +329,37 @@ class OcrTests(unittest.TestCase):
                             ff, CFG, TODAY)
         self.assertEqual([r.status for r in res], ["Found"] * 3)
         self.assertTrue(all(r.phone_match == "exact" for r in res))
+
+    def test_hindi_form(self):
+        from PIL import Image, ImageDraw, ImageFont
+        nirmala = Path("C:/Windows/Fonts/Nirmala.ttc")
+        if not nirmala.is_file():
+            self.skipTest("Nirmala font not available")
+        f = ImageFont.truetype(str(nirmala), 40)
+        img = Image.new("RGB", (1500, 800), "white")
+        d = ImageDraw.Draw(img)
+        xs = [60, 300, 800, 1150]
+        for x, h in zip(xs, ["क्रमांक", "लाभार्थी का नाम", "मोबाइल नंबर", "योजना"]):
+            d.text((x, 60), h, fill="black", font=f)
+        # invented names (not real people), written in Hindi on the form
+        people = [("राम कुमार", "Ram Kumar"), ("कमला देवी", "Kamla Devi"),
+                  ("सुनीता शर्मा", "Sunita Sharma")]
+        for i, (hi, _) in enumerate(people, start=1):
+            for x, t in zip(xs, [str(i), hi, ph(40 + i), "पेंशन"]):
+                d.text((x, 60 + i * 100), t, fill="black", font=f)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "SYNTHHINDI.png"
+            img.save(path)
+            ff = cd.Reader(CFG, Path(tmp) / "cache").read(
+                cd.FormFile(1, "SYNTHHINDI", str(path), "downloaded"), path)
+        self.assertEqual((ff.kind, ff.script), ("list", "devanagari"))
+        self.assertTrue(any("राम" in fr.original.get("name", "") for fr in ff.rows))
+        res = cd.match_rows([xrow(i, en, ph(40 + i), "Pension")
+                             for i, (_, en) in enumerate(people, 1)], ff, CFG, TODAY)
+        self.assertEqual(res[0].status, "Found")                     # ram kumar
+        self.assertEqual(res[2].status, "Found")                     # sunita sharma
+        self.assertEqual({r.result for r in res}, {"FLAG"})          # never PASS yet
+        self.assertIn("[", cd._as_read(res[0].form_row, "name"))     # Hindi shown too
 
     def test_no_header_matched_line_by_line(self):
         from PIL import Image, ImageDraw, ImageFont

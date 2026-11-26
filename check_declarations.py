@@ -68,6 +68,7 @@ class FormRow:
     cells: dict                    # column -> text as read
     confidence: float | None
     number: int = 0                # 1-based position among the file's extracted rows
+    original: dict = field(default_factory=dict)   # column -> text in its own script (Indian-script forms)
 
 
 @dataclass
@@ -86,6 +87,9 @@ class FormFile:
     letter: dict = field(default_factory=dict)        # date, declared_count, signatory, signed
     notes: list = field(default_factory=list)
     line_mode: bool = False        # no table header: each text line is a row
+    script: str = "english"        # english, or the Indian script it was read in (devanagari, tamil, ...)
+    skip_reason: str = ""
+    orig_lines: list = field(default_factory=list)    # lines in their own script (Indian-script forms)
 
 
 @dataclass
@@ -143,9 +147,13 @@ def norm_phone(s) -> str:
     """The 10-digit Indian mobile number in s, or '' if there isn't exactly one."""
     if isinstance(s, float) and s.is_integer():
         s = int(s)
-    found = re.findall(r"(?<!\d)(?:\+?91[\s-]?|0)?([6-9]\d{9})(?!\d)",
-                       re.sub(r"(?<=\d)[\s-](?=\d)", "", "" if s is None else str(s)))
-    return found[0] if len(set(found)) == 1 else ""
+    text = "" if s is None else str(s)
+    rx = r"(?<!\d)(?:\+?91[\s-]?|0)?([6-9]\d{9})(?!\d)"
+    # As written first (a serial number, a space, then the phone); only if that finds
+    # nothing, join digit groups split by spaces or dashes (a phone written as 5 + 5 digits).
+    found = set(re.findall(rx, text)) or set(re.findall(rx, re.sub(r"(?<=\d)[\s-](?=\d)", "",
+                                                                    text)))
+    return found.pop() if len(found) == 1 else ""
 
 
 def norm_name(s: str, mcfg: dict) -> list[str]:
@@ -251,29 +259,52 @@ def scheme_similarity(excel: str, form: str) -> float:
 # ================================================================ reading a form
 
 class Reader:
-    """Local RapidOCR with page orientation, upscaling and an OCR cache."""
+    """Local RapidOCR with page orientation, upscaling and an OCR cache.
+
+    Two recognition models, both offline: 'en' (RapidOCR's default, Latin script)
+    for every form, and 'hi' (PP-OCRv5 Devanagari) as a second pass for forms the
+    English model can't read. Hindi text is transliterated to English letters for
+    matching only (translit.py); the Hindi as read is kept for the report."""
 
     def __init__(self, cfg: dict, cache_dir: Path | None):
-        from doc_extract import LocalEngine
         self.cfg = cfg
-        o = cfg["ocr"]
-        self.engine = LocalEngine({"min_confidence": o["min_confidence"],
-                                   "slope_strip_rows": o["slope_strip_rows"],
-                                   "column_tolerance": o["column_tolerance"],
-                                   "render_dpi": o["render_dpi"]})
+        self.engines: dict = {}
         self.cache_dir = cache_dir
+        o = cfg["ocr"]
         # Bump OCR_VERSION when the page reading changes, so old cache entries are redone.
         self.settings_key = hashlib.sha1(json.dumps([OCR_VERSION, o], sort_keys=True)
                                          .encode()).hexdigest()[:10]
 
+    def engine(self, lang: str = "en"):
+        if lang not in self.engines:
+            from doc_extract import LocalEngine
+            o = self.cfg["ocr"]
+            eng = LocalEngine({"min_confidence": o["min_confidence"],
+                               "slope_strip_rows": o["slope_strip_rows"],
+                               "column_tolerance": o["column_tolerance"],
+                               "render_dpi": o["render_dpi"]})
+            if lang != "en":
+                import logging
+                from rapidocr import RapidOCR
+                from rapidocr.utils.typings import LangRec, ModelType, OCRVersion
+                spec = self.cfg["indic"]["scripts"][lang]
+                logging.disable(logging.INFO)
+                eng.ocr = RapidOCR(params={"Rec.lang_type": LangRec(spec["model"]),
+                                           "Rec.model_type": ModelType.MOBILE,
+                                           "Rec.ocr_version": OCRVersion(spec["version"])})
+                logging.disable(logging.NOTSET)
+            self.engines[lang] = eng
+        return self.engines[lang]
+
     # ---- OCR (cached)
-    def _ocr_page(self, img):
+    def _ocr_page(self, img, lang: str):
         from PIL import Image
         o = self.cfg["ocr"]
+        eng = self.engine(lang)
         if min(img.size) < o["upscale_below_px"]:
             img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
 
-        ps = self.engine._pieces(img)
+        ps = eng._pieces(img)
         conf = statistics.mean(p.score for p in ps) if ps else 0.0
         words = [p for p in ps if len(p.text) >= 3]
         tall = (sum((p.y1 - p.y0) > 1.5 * (p.x1 - p.x0) for p in words) / len(words)
@@ -283,16 +314,17 @@ class Reader:
         # Sideways (text runs vertically) or poorly read: score the four orientations
         # with RapidOCR's per-line flip turned off, so upside-down text scores low.
         angle = max((0, 90, 180, 270), key=lambda a: self._upright_weight(
-            img.rotate(a, expand=True) if a else img))      # PIL rotates anticlockwise
+            img.rotate(a, expand=True) if a else img, eng))   # PIL rotates anticlockwise
         if angle == 0:
             return 0, ps
-        return angle, self.engine._pieces(img.rotate(angle, expand=True))
+        return angle, eng._pieces(img.rotate(angle, expand=True))
 
-    def _upright_weight(self, img) -> float:
+    @staticmethod
+    def _upright_weight(img, eng) -> float:
         import numpy as np
         small = img if max(img.size) <= 1600 else img.resize(
             (img.width * 1600 // max(img.size), img.height * 1600 // max(img.size)))
-        r = self.engine.ocr(np.array(small), use_cls=False)
+        r = eng.ocr(np.array(small), use_cls=False)
         if r.txts is None:
             return 0.0
         total = 0.0
@@ -303,12 +335,16 @@ class Reader:
                 total += float(s) * len(t.strip())
         return total
 
-    def pieces(self, path: Path, use_cache: bool = True):
-        """[(rotation, [pieces])] per page, from the cache when the file is unchanged."""
+    def pieces(self, path: Path, use_cache: bool = True, lang: str = "en"):
+        """[(rotation, [pieces])] per page, from the cache when the file is unchanged.
+        English results keep the original cache name and key, so existing caches stay valid."""
         from doc_extract import _Piece, load_pages
         st = path.stat()
         key = f"{st.st_size}-{int(st.st_mtime)}-{self.settings_key}"
-        cache = self.cache_dir / f"{path.stem}.json" if self.cache_dir else None
+        if lang != "en":
+            key += f"-{lang}"
+        suffix = ".json" if lang == "en" else f".{lang}.json"
+        cache = self.cache_dir / f"{path.stem}{suffix}" if self.cache_dir else None
         if use_cache and cache and cache.is_file():
             try:
                 data = json.loads(cache.read_text(encoding="utf-8"))
@@ -319,14 +355,13 @@ class Reader:
                 pass
         pages = []
         for img in load_pages(path, self.cfg["ocr"]["render_dpi"]):
-            rot, ps = self._ocr_page(img)
-            pages.append((rot, ps))
+            pages.append(self._ocr_page(img, lang))
         if cache:
             cache.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache.with_suffix(".tmp")
             tmp.write_text(json.dumps({"key": key, "pages": [
                 {"rotation": r, "pieces": [[p.text, p.score, p.x0, p.y0, p.x1, p.y1] for p in ps]}
-                for r, ps in pages]}), encoding="utf-8")
+                for r, ps in pages]}, ensure_ascii=False), encoding="utf-8")
             tmp.replace(cache)
         return pages
 
@@ -335,41 +370,150 @@ class Reader:
         cfg = self.cfg
         text_layer = pdf_text_layer(path)
         if text_layer and share(INDIC, text_layer) > cfg["language"]["max_indic_share"]:
-            ff.kind = "skipped"
-            ff.notes.append("text layer is mostly Indic script (non-English)")
-            return ff
+            ff.notes.append("text layer is mostly Indian script")
+            return self._try_indic(ff, path, use_cache, 0.0) or self._skip(ff)
         pages = self.pieces(path, use_cache)
         ff.pages = len(pages)
         ff.rotations = [r for r, _ in pages]
         all_pieces = [p for _, ps in pages for p in ps]
         if not all_pieces:
-            ff.kind = "unreadable"
-            ff.notes.append("no text found on any page")
-            return ff
+            ff.notes.append("English OCR: no text found on any page")
+            return self._try_indic(ff, path, use_cache, 0.0) or self._skip(ff)
         ff.mean_confidence = round(statistics.mean(p.score for p in all_pieces), 3)
         text = "".join(p.text for p in all_pieces)
         letters = sum(ch.isalpha() and ch.isascii() for ch in text)
         nonspace = sum(not ch.isspace() for ch in text) or 1
         lang = cfg["language"]
-        if share(INDIC, text) > lang["max_indic_share"] or (
-                ff.mean_confidence < lang["min_mean_confidence"]
-                and letters / nonspace < lang["min_letter_share"]):
-            ff.kind = "skipped"
-            ff.notes.append("OCR reads little English text (non-English or unreadable)")
-            return ff
-        per_page = nonspace / max(1, len(pages))
-        if per_page < lang["min_chars_per_page"] and \
-                ff.mean_confidence < lang["low_text_max_confidence"]:
-            ff.kind = "skipped"
-            ff.notes.append(f"only {per_page:.0f} characters read per page, at low confidence "
-                            "(handwritten or non-English?)")
-            return ff
+        # Judge the English reading by its letters only: digits (phone numbers) read
+        # well whatever the script, so they can hide a page of unread Hindi.
+        words = [p for p in all_pieces if sum(c.isascii() and c.isalpha() for c in p.text) >= 2]
+        word_conf = statistics.mean(p.score for p in words) if words else 0.0
+        letters_pp = letters / max(1, len(pages))
+        unreadable = share(INDIC, text) > lang["max_indic_share"] or (
+            ff.mean_confidence < lang["min_mean_confidence"]
+            and letters / nonspace < lang["min_letter_share"]) or (
+            nonspace / max(1, len(pages)) < lang["min_chars_per_page"]
+            and ff.mean_confidence < lang["low_text_max_confidence"])
+        doubtful = unreadable or word_conf < lang["min_word_confidence"] \
+            or letters_pp < lang["min_letters_per_page"]
+        if doubtful:
+            ff.notes.append(f"English OCR: {letters_pp:.0f} letters per page, word confidence "
+                            f"{word_conf:.2f}")
+            first = pages[0][1]
+            en_weight = sum(p.score * len(p.text) for p in first
+                            if sum(c.isascii() and c.isalpha() for c in p.text) >= 2)
+            done = self._try_indic(ff, path, use_cache, en_weight)
+            if done is not None:
+                return done
+            if unreadable:
+                return self._skip(ff)
+        return self._classify(ff, pages, {})
 
+    @staticmethod
+    def _skip(ff: FormFile) -> FormFile:
+        ff.kind = "skipped"
+        ff.skip_reason = ff.skip_reason or ("probably handwritten, or a script with no model "
+                                            "(neither English nor Indian-script OCR reads it)")
+        return ff
+
+    def _probe(self, path: Path, use_cache: bool) -> dict:
+        """{script: weight} from reading the first page with each Indian-script model
+        (weight = OCR score x characters, counting only text in that script). Cached."""
+        from doc_extract import load_pages
+        from translit import script_share
+        scripts = self.cfg["indic"]["scripts"]
+        st = path.stat()
+        key = f"{st.st_size}-{int(st.st_mtime)}-{self.settings_key}-{sorted(scripts)}"
+        cache = self.cache_dir / f"{path.stem}.probe.json" if self.cache_dir else None
+        if use_cache and cache and cache.is_file():
+            try:
+                data = json.loads(cache.read_text(encoding="utf-8"))
+                if data.get("key") == key:
+                    return data["weights"]
+            except (ValueError, KeyError, TypeError):
+                pass
+        img = load_pages(path, self.cfg["ocr"]["render_dpi"])[0]
+        weights = {}
+        for name in scripts:
+            _, ps = self._ocr_page(img, name)
+            weights[name] = round(sum(p.score * len(p.text) for p in ps
+                                      if script_share(p.text, name) > 0.5), 1)
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"key": key, "weights": weights}), encoding="utf-8")
+        return weights
+
+    def _try_indic(self, ff: FormFile, path: Path, use_cache: bool,
+                   en_weight: float) -> FormFile | None:
+        """Second pass for a form the English model reads badly: find which Indian
+        script it is in (Hindi, Tamil, Telugu, Kannada: the offline models RapidOCR
+        has), and if that model reads the first page clearly better than the English
+        one (`indic.beat_english` times its weight), read the form with it,
+        transliterate for matching and classify it like any form. Returns None when
+        no Indian script does better (the caller keeps or skips the English reading);
+        a skipped FormFile when the script is found but reads too poorly."""
+        from doc_extract import _Piece
+        from translit import script_share, to_latin
+        h = self.cfg["indic"]
+        if not h.get("enabled", False):
+            ff.skip_reason = "not read: English OCR fails and the Indian-script pass is off"
+            return None
+        weights = self._probe(path, use_cache)
+        script = max(weights, key=weights.get) if weights else None
+        ff.notes.append("first-page reading weight: english " + f"{en_weight:.0f}, " +
+                        ", ".join(f"{k} {v:.0f}" for k, v in weights.items()))
+        if not script or weights[script] <= max(0.0, en_weight) * h["beat_english"] \
+                or weights[script] <= 0:
+            return None
+        pages = self.pieces(path, use_cache, script)
+        all_pieces = [p for _, ps in pages for p in ps]
+        text = "".join(p.text for p in all_pieces)
+        nonspace = sum(not ch.isspace() for ch in text)
+        share_ = script_share(text, script)
+        conf = statistics.mean(p.score for p in all_pieces) if all_pieces else 0.0
+        per_page = nonspace / max(1, len(pages))
+        ff.notes.append(f"{script} OCR: {per_page:.0f} characters per page, {share_:.0%} "
+                        f"{script} letters, mean confidence {conf:.2f}")
+        if share_ < h["min_script_share"] or per_page < h["min_chars_per_page"] \
+                or conf < h["min_confidence"]:
+            ff.kind = "skipped"
+            ff.skip_reason = (f"probably handwritten: closest script {script}, but it "
+                              "doesn't read well")
+            return ff
+        ff.kind, ff.script = "not_checked", script
+        ff.pages, ff.rotations = len(pages), [r for r, _ in pages]
+        ff.mean_confidence = round(conf, 3)
+        original: dict[int, str] = {}
+        latin_pages = []
+        for rot, ps in pages:
+            out = []
+            for p in ps:
+                q = _Piece(to_latin(p.text), p.score, p.x0, p.y0, p.x1, p.y1)
+                original[id(q)] = p.text
+                out.append(q)
+            latin_pages.append((rot, out))
+        return self._classify(ff, latin_pages, original)
+
+    def _classify(self, ff: FormFile, pages, original: dict) -> FormFile:
+        """Rebuild the table and decide list / letter. `original` maps a transliterated
+        piece to the Hindi it was read as (empty for English forms)."""
+        from doc_extract import _Piece
+        cfg = self.cfg
+        orig_lines = []
         for pno, (_, ps) in enumerate(pages, start=1):
             ff.lines += [(pno, t) for t in group_lines(ps)]
-        schema = {"table": {"columns": cfg["form_columns"],
+            if original:          # same positions, so the lines line up one to one
+                orig_lines += group_lines([_Piece(original.get(id(p), p.text), p.score, p.x0,
+                                                  p.y0, p.x1, p.y1) for p in ps])
+        ff.orig_lines = orig_lines
+        columns = cfg["form_columns"]
+        if original:              # Indian-script form: add its transliterated header words
+            extra = cfg["indic"].get("header_words", {})
+            columns = {c: {**spec, "header": list(spec.get("header", [])) + extra.get(c, [])}
+                       for c, spec in columns.items()}
+        schema = {"table": {"columns": columns,
                             "min_cells_per_row": cfg["min_cells_per_row"]}}
-        ex = self.engine.rebuild([ps for _, ps in pages], schema)
+        ex = self.engine("en").rebuild([ps for _, ps in pages], schema)
         cols = Counter(c for r in ex.rows for c in r)
         ff.columns_found = sorted(cols)
         ff.notes += [n for n in ex.notes if "header" in n]
@@ -380,8 +524,10 @@ class Reader:
             n += 1
             confs = [c.confidence for c in r.values() if c.confidence is not None]
             page = next((c.page for c in r.values() if c.page), 0)
+            orig = ({c: " ".join(original.get(id(p), p.text) for p in (v.parts or []))
+                     for c, v in r.items()} if original else {})
             ff.rows.append(FormRow(page, {c: v.text for c, v in r.items()},
-                                   round(min(confs), 3) if confs else None, n))
+                                   round(min(confs), 3) if confs else None, n, orig))
         if ff.rows and "name" in cols:
             ff.kind = "list"
         else:
@@ -392,7 +538,8 @@ class Reader:
             if len(ff.lines) >= lcfg["max_lines"] or phones >= lcfg["max_phone_lines"]:
                 ff.kind, ff.line_mode = "list", True
                 ff.rows = [FormRow(pg, {"name": t, **({"phone": norm_phone(t)}
-                                                      if norm_phone(t) else {})}, None, n)
+                                                      if norm_phone(t) else {})}, None, n,
+                                   {"name": orig_lines[n - 1]} if orig_lines else {})
                            for n, (pg, t) in enumerate(ff.lines, start=1)]
                 ff.columns_found = ["name"] + (["phone"] if phones else [])
                 ff.notes.append("no table header recognised: matched line by line "
@@ -513,7 +660,7 @@ def match_rows(excel_rows: list[ExcelRow], ff: FormFile, cfg: dict,
     today = today or date.today()
     m = cfg["matching"]
     out = []
-    if ff.kind != "list":
+    if ff.kind not in ("list", "letter"):
         status = {"letter": "Letter only", "skipped": "Skipped (non-English or unreadable)",
                   "unreadable": "Skipped (non-English or unreadable)",
                   "not_checked": "Not checked"}.get(ff.kind)
@@ -527,7 +674,7 @@ def match_rows(excel_rows: list[ExcelRow], ff: FormFile, cfg: dict,
                                      else "")]))
         return out
 
-    if not ff.line_mode:
+    if ff.kind == "list" and not ff.line_mode:
         reassign_columns(excel_rows, ff, m)
     prepared = []
     for fr in ff.rows:
@@ -615,6 +762,15 @@ def match_rows(excel_rows: list[ExcelRow], ff: FormFile, cfg: dict,
                     rr.name_score, rr.name_tokens = s, t
                     rr.reasons.append(f"name read on page {pg} outside the table")
                     break
+        if rr.form_row is None and rr.status == "Not found" and x.phone:
+            for pg, t in ff.lines:
+                if x.phone in digits(t):
+                    rr.status = "Found in text, not in a table row"
+                    rr.reasons.append(f"phone number read on page {pg} (name not confirmed)")
+                    break
+        if ff.kind == "letter" and rr.status == "Not found":
+            rr.status = "Letter only"
+            rr.reasons.append("letter: name and phone not found in its text")
         rr.result = result_for(rr.status, cfg)
         if rr.form_row is not None:
             fr = rr.form_row
@@ -633,6 +789,10 @@ def match_rows(excel_rows: list[ExcelRow], ff: FormFile, cfg: dict,
             rr.reasons.append("name not found in this form"
                               + (f" (closest similarity {rr.name_score:.2f})"
                                  if rr.name_score else ""))
+        if ff.script != "english":
+            # Indian-script reading and transliteration are not measured yet: never PASS.
+            rr.result = worst(rr.result, cfg["indic"]["min_result"])
+            rr.reasons.append(f"read in {ff.script} and transliterated: check by eye")
         out.append(rr)
     return out
 
@@ -890,15 +1050,25 @@ ROW_HEADERS = ["Workbook", "Sheet", "Excel row", "Form #", "Result", "Match stat
                "Found in form #", "Reasons"]
 
 
+def _as_read(fr: FormRow | None, col: str) -> str:
+    """The cell as read; for an Indian-script form, the English-letter version followed
+    by the text in its own script, e.g. 'ram kumar [राम कुमार]'."""
+    if fr is None:
+        return ""
+    text = fr.cells.get(col, "")
+    orig = fr.original.get(col, "")
+    return f"{text} [{orig}]" if orig and orig != text else text
+
+
 def _row_values(rr: RowResult) -> list:
     fr = rr.form_row
     x = rr.excel
     dob = x.dob.date() if isinstance(x.dob, datetime) else x.dob
     return [x.workbook, x.sheet, x.row, rr.file_index, rr.result, rr.status, x.name,
-            fr.cells.get("name", "") if fr else "", rr.name_score,
+            _as_read(fr, "name"), rr.name_score,
             "yes" if rr.phone_match == "exact" else ("" if fr is None else "no"),
             ("yes" if rr.name_only_match else "no") if fr else "",
-            x.phone, fr.cells.get("phone", "") if fr else "", x.scheme, rr.scheme_read,
+            x.phone, _as_read(fr, "phone"), x.scheme, _as_read(fr, "scheme") if fr else "",
             rr.scheme_result, dob, rr.dob_read, rr.dob_result,
             fr.number if fr else None, fr.page if fr else None, rr.other_file_index,
             "\n".join(rr.reasons)]
@@ -930,7 +1100,8 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
     linked = Counter(r.file_index for r in results)
     found = Counter(r.file_index for r in results if r.status in MATCHED)
     ws = wb.create_sheet("Forms")
-    ws.append(["Form #", "Local file", "Download status", "Form type", "Pages", "Rotations",
+    ws.append(["Form #", "Local file", "Download status", "Form type", "Script", "Pages",
+               "Rotations",
                "Columns found", "Rows read", "Excel rows linked", "Excel rows found",
                "Mean OCR confidence", "Letter date", "Declared count", "Signatory (as read)",
                "Result", "Findings / notes"])
@@ -938,7 +1109,9 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
         fnd = file_findings(ff, linked.get(ff.index, 0), cfg)
         L = ff.letter or {}
         ws.append([ff.index, Path(ff.local_file).name if ff.local_file else "",
-                   ff.download_status, ff.kind, ff.pages,
+                   ff.download_status, ff.kind,
+                   ff.script if ff.kind not in ("not_downloaded", "not_checked") else "",
+                   ff.pages,
                    ", ".join(str(r) for r in ff.rotations if r) or "",
                    ", ".join(c for c in ff.columns_found if not c.startswith("other_")),
                    len(ff.rows), linked.get(ff.index, 0), found.get(ff.index, 0),
@@ -946,9 +1119,10 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
                    L.get("declared_count") if ff.kind == "letter" else None,
                    L.get("signatory", "") if ff.kind == "letter" else "",
                    worst(*(r for r, _ in fnd)) if fnd else (PASS if ff.kind == "list" else ""),
-                   "\n".join([r for _, r in fnd] + ff.notes)])
-    _style(ws, {1: 7, 2: 40, 3: 14, 4: 12, 5: 6, 6: 9, 7: 24, 8: 8, 9: 9, 10: 9, 11: 10,
-                12: 12, 13: 9, 14: 30, 15: 8, 16: 60})
+                   "\n".join([r for _, r in fnd] + ([ff.skip_reason] if ff.skip_reason else [])
+                             + ff.notes)])
+    _style(ws, {1: 7, 2: 40, 3: 14, 4: 12, 5: 11, 6: 6, 7: 9, 8: 24, 9: 8, 10: 9, 11: 9,
+                12: 10, 13: 12, 14: 9, 15: 30, 16: 8, 17: 60})
 
     ws = wb.create_sheet("Form rows (as read)")
     used = defaultdict(list)
@@ -958,19 +1132,21 @@ def write_report(files: dict[int, FormFile], results: list[RowResult], cfg: dict
                 f"{rr.excel.workbook} row {rr.excel.row}")
     cols = [c for c in cfg["form_columns"]]
     ws.append(["Form #", "Form row", "Page", *cols, "Lowest OCR confidence",
-               "Matched to Excel row(s)"])
+               "Matched to Excel row(s)", "Script", "As written (own script)"])
     for ff in files.values():
         for fr in ff.rows:
             ws.append([ff.index, fr.number, fr.page, *[fr.cells.get(c, "") for c in cols],
-                       fr.confidence, ", ".join(used.get((ff.index, fr.number), []))])
+                       fr.confidence, ", ".join(used.get((ff.index, fr.number), [])),
+                       ff.script, " | ".join(f"{c}: {t}" for c, t in fr.original.items()
+                                             if t and not c.startswith("other_"))])
     _style(ws, {1: 7, 2: 8, 3: 6, **{4 + i: 18 for i in range(len(cols))}})
 
     ws = wb.create_sheet("Skipped non-English")
-    ws.append(["Form #", "File name", "Reason"])
+    ws.append(["Form #", "File name", "Why", "Details"])
     for ff in files.values():
         if ff.kind in ("skipped", "unreadable"):
-            ws.append([ff.index, Path(ff.local_file).name, "; ".join(ff.notes)])
-    _style(ws, {1: 7, 2: 40, 3: 60})
+            ws.append([ff.index, Path(ff.local_file).name, ff.skip_reason, "; ".join(ff.notes)])
+    _style(ws, {1: 7, 2: 40, 3: 50, 4: 60})
 
     ws = wb.create_sheet("Dead links")
     ws.append(["Form #", "Download status", "Excel rows linked", "Workbook rows"])
@@ -996,6 +1172,11 @@ def summarise(files: dict[int, FormFile], results: list[RowResult], cfg: dict) -
             "no: every would-be FAIL is shown as FLAG"),
            ("Forms", len(files))]
     out += [(f"Forms: {k.replace('_', ' ')}", v) for k, v in sorted(kinds.items())]
+    scripts = Counter(ff.script for ff in files.values() if ff.kind in ("list", "letter"))
+    out += [(f"Forms read in: {k}", v) for k, v in sorted(scripts.items())]
+    skips = Counter(ff.skip_reason.split(":")[0].split(" (")[0] or "other"
+                    for ff in files.values() if ff.kind in ("skipped", "unreadable"))
+    out += [(f"Skipped: {k}", v) for k, v in sorted(skips.items())]
     out += [("Excel rows checked", len(results))]
     out += [(f"Result: {k}", res.get(k, 0)) for k in (PASS, FLAG, FAIL)]
     out += [(f"Status: {k}", v) for k, v in st.most_common()]

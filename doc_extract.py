@@ -35,6 +35,7 @@ class Cell:
     text: str
     confidence: float | None = None  # lowest OCR score of the pieces; None if the engine gives none
     page: int | None = None
+    parts: list | None = None        # the OCR pieces the text was joined from (local engine only)
 
 
 @dataclass
@@ -262,7 +263,8 @@ class LocalEngine:
                         else:
                             lines.append([p])
                     ordered = [p for ln in lines for p in sorted(ln, key=lambda p: p.x0)]
-                    row[c] = Cell(" ".join(p.text for p in ordered), min(p.score for p in ps), pno)
+                    row[c] = Cell(" ".join(p.text for p in ordered), min(p.score for p in ps), pno,
+                                  ordered)
                 rows.append(row)
 
         fields: dict[str, Cell] = {}

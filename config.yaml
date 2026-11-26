@@ -271,6 +271,10 @@ declaration_check:
     # low_text_max_confidence, is mostly unreadable to RapidOCR (handwritten or another script).
     min_chars_per_page: 300
     low_text_max_confidence: 0.85
+    # Letters only (digits read well in any script): fewer letters per page than this, or
+    # letters read below this confidence, and the Indian-script models are tried too.
+    min_letters_per_page: 150
+    min_word_confidence: 0.85
   # Excel columns used for matching, found by header text (first match wins).
   excel_fields:
     name: [Beneficiaries Name, Beneficiary Name, Name of Beneficiary, Name]
@@ -306,7 +310,7 @@ declaration_check:
   matching:
     # Names are compared after lower-casing, dropping titles and punctuation, and
     # expanding the abbreviations below. Only for comparison: the report shows names as read.
-    titles: [mr, mrs, ms, smt, shri, sri, km, kumari, miss, dr, late]
+    titles: [mr, mrs, ms, smt, shri, sri, km, kumari, miss, dr, late, shrimti, shrimati, sushri, thiru, thirumathi]
     abbreviations: {kr: kumar, md: mohammad, mohd: mohammad, mohd.: mohammad}
     word_prefilter: 0.6            # speed: only rows with a word this similar to a name word are compared
     name_pass: 0.90                # similarity at or above: name found
@@ -336,3 +340,37 @@ declaration_check:
     Letter only: FLAG
     Skipped (non-English or unreadable): FLAG
     Not checked: FLAG
+
+  # Second pass for forms the English model can't read: Indian scripts. Offline
+  # RapidOCR recognition models (PP-OCR, Apache-2.0), fetched once by RapidOCR with a
+  # checksum check; nothing is sent anywhere. The first page is tried with each model
+  # and the best-reading script is used for the whole form. Text is transliterated to
+  # English letters (translit.py) for matching only; the report shows the original.
+  # RapidOCR has no Malayalam or Bengali model, so such forms stay skipped.
+  indic:
+    enabled: true
+    scripts:
+      devanagari: {model: devanagari, version: PP-OCRv5}   # Hindi, Marathi, ...
+      tamil: {model: ta, version: PP-OCRv5}
+      telugu: {model: te, version: PP-OCRv5}
+      kannada: {model: ka, version: PP-OCRv4}
+    min_script_share: 0.4      # share of the text that must be in the detected script
+    min_chars_per_page: 50
+    min_confidence: 0.70
+    min_result: FLAG           # not measured yet: Indian-script rows are never PASS
+    # Header words of Indian-script forms, as transliterated by translit.py. Added to
+    # form_columns only for forms read in an Indian script: short words such as "nam"
+    # or "gram" would wrongly match ordinary text on English forms.
+    header_words:
+      sr: [kramank, kr san, kram sankhya, krama sankhya, krama sankhye, va en]
+      name: [nam, labharthi ka nam, labharthi nam, hitagrahi ka nam, avedak ka nam, peyar, peru, hesaru]
+      guardian: [pita ka nam, pati ka nam, pita/pati ka nam]
+      dob: [janm tithi, janmatithi]
+      age: [ayu, umr]
+      gender: [ling]
+      phone: [mobail, mobail nambar, mobail nan, sampark, sampark nambar, phon nambar, kaipechi en, tolaipechi]
+      scheme: [yojna, yojna ka nam, seva, tittam, pathakam, yojane]
+      other_address: [pata, gram, panchayat, vard]
+      other_date: [dinank, tarikh]
+      other_sign: [hastakshar, angutha, kaiyoppam]
+    beat_english: 1.5          # used only if it reads the first page this much better than English

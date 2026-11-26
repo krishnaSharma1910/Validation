@@ -473,8 +473,16 @@ Statuses:
 2. Each page is read with RapidOCR.
 3. The table is rebuilt: header words give the columns (`declaration_check.form_columns`), and
    vertical position gives the rows.
-4. The form is classified as a beneficiary **list** or a **letter**. Non-English or unreadable
-   forms are skipped and listed in the report.
+4. The form is classified as a beneficiary **list** or a **letter**.
+
+**Indian-script forms.** If the English reading looks doubtful (few letters, or low word
+confidence), the first page is probed with RapidOCR's Hindi, Tamil, Telugu and Kannada models
+(`declaration_check.indic`). If one of them reads clearly better than English, the whole form is
+read in that script and spelled in English letters by `translit.py` (rule-based, local), so the
+names can be compared with the Excel. The report shows each value both ways, e.g.
+`ram kumar [राम कुमार]`. These rows are never better than FLAG (`indic.min_result`), because the
+English spelling needs checking by eye. Forms that read well in no script are skipped as
+probably handwritten. There is no Malayalam or Bengali model.
 
 OCR results are cached in `cache\declarations\`, so re-runs only redo matching.
 

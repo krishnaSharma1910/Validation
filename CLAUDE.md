@@ -110,6 +110,7 @@ How a change happens:
 | `tools/download_declarations.py` | Downloads the declaration forms linked in partner workbooks (login or `--no-login`); finds the Declaration column by header |
 | `check_declarations.py` | Declaration forms: OCR (cached, auto-rotated), list/letter, matches each linked Excel row (name + phone, then scheme, DOB); Excel report |
 | `tools/run_declaration_pipeline.py` | One command: download → check → report (`--limit`, `--clean`) |
+| `translit.py` | Rule-based Indian script → English letters (Devanagari, Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati) for name matching |
 | `evaluate_declarations.py` | Declaration reader accuracy against a hand-checked CSV (printed vs handwritten) |
 | `download_models.py` | Downloads the headcount and gender models into `models/` (checksums verified) |
 | `export_gender_model.py` | One-time ONNX conversion of the gender model (run in a throwaway env with PyTorch) |

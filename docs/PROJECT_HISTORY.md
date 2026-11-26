@@ -273,6 +273,23 @@ are matched line by line, so scheme can't be compared on them.
 Accuracy is **not measured yet**. Phase 4 is next: hand-check 3–5 forms with
 `evaluate_declarations.py`.
 
+### Indian-script forms (25 Nov)
+
+The 40 skipped forms turned out to be Telugu (39) and Kannada (1), not handwriting. RapidOCR's
+Telugu, Kannada, Hindi and Tamil models (PP-OCR, Apache-2.0) now read a form when English reads it
+badly, and `translit.py` spells the text in English letters for matching.
+
+- All 40 now read: 30 lists, 41 letters, 0 skipped, 2 dead links. Readable share of Excel rows
+  went from 56% to 99%.
+- English results unchanged: 993 Found, 776 PASS.
+- **But the Telugu forms give no name matches.** All 40 are one page of 14–30 lines; 0 of 2,966
+  linked phones appear on them, and the best name similarity is at most 0.8. Opening form #23
+  showed why: it is a one-page **community declaration letter** from the panchayat ("499
+  beneficiaries … the list of beneficiaries is attached"), with no names on it. 498 Excel rows
+  link to it. The attached list isn't in the downloaded file.
+- Next: read these with Sarvam (allowed by Krishna on 26 Nov) to confirm what they are, and check
+  the letters' declared count, date and signature.
+
 ## Open items / next steps
 
 - **Handwritten declaration form:** waits for the Sarvam engine (credits plus approval).
