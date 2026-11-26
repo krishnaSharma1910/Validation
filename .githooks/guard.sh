@@ -32,10 +32,12 @@ fi
 # 3. New work on GitHub that this copy doesn't have yet.
 t=""; command -v timeout >/dev/null 2>&1 && t="timeout 20"
 if $t git fetch --quiet origin 2>/dev/null; then
-  missing=$(git rev-list --count HEAD..origin/master 2>/dev/null || echo 0)
+  # During a merge commit, the commit being merged in (MERGE_HEAD) counts as had.
+  merging=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null)
+  missing=$(git rev-list --count origin/master --not HEAD $merging 2>/dev/null || echo 0)
   if [ "$missing" -gt 0 ]; then
     echo "BLOCKED: origin/master has $missing new commit(s) this branch doesn't have:"
-    git log --format='  - %h %an: %s' HEAD..origin/master | head -10
+    git log --format='  - %h %an: %s' origin/master --not HEAD $merging | head -10
     echo "Pull them in first:  git pull --rebase origin master   (then re-run what you changed)"
     fail=1
   fi
