@@ -110,7 +110,8 @@ How a change happens:
 | `tools/download_declarations.py` | Downloads the declaration forms linked in partner workbooks (login or `--no-login`); finds the Declaration column by header |
 | `check_declarations.py` | Declaration forms: OCR (cached, auto-rotated), list/letter, matches each linked Excel row (name + phone, then scheme, DOB); Excel report |
 | `tools/run_declaration_pipeline.py` | One command: download → check → report (`--limit`, `--clean`) |
-| `check_declarations.py` → `SarvamReader` | Sarvam Document AI for forms the local OCR can't read (off by default; cached; capped at FLAG) |
+| `check_declarations.py` → `SarvamReader` | Sarvam Document AI for forms the local OCR can't read (off by default; cached; capped at FLAG); `--sarvam-forms` / `--sarvam-max-pages` send chosen forms within a page budget |
+| `vl_reader.py` | Optional PaddleOCR-VL (local, Apache-2.0) reader in its own `.venv-vl`; caches each page; used by `check_declarations.py --reader vl`. Slow on CPU (2–5 min per page) |
 | `translit.py` | Rule-based Indian script → English letters (Devanagari, Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati) for name matching |
 | `evaluate_declarations.py` | Declaration reader accuracy against a hand-checked CSV (printed vs handwritten) |
 | `download_models.py` | Downloads the headcount and gender models into `models/` (checksums verified) |

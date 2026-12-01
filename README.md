@@ -495,6 +495,7 @@ The key goes in `.env` as `SARVAM_API_KEY`.
 ```
 python check_declarations.py --sarvam-dry-run      # forms, pages and cost; sends nothing
 python check_declarations.py --sarvam-limit 1      # send at most 1 form this run
+python check_declarations.py --sarvam-forms 1 5 --sarvam-max-pages 60   # also send these forms (even English), within 60 pages
 ```
 
 - Each answer is cached as `cache\declarations\<file>.sarvam.json`, so a form is never paid for
@@ -626,3 +627,19 @@ The test set covers:
 - **Cropped stamps.** When a photo is cropped so the stamp is cut off, the stamp checks are
   FLAG ("could not read"). The duplicate check still catches the crop.
 - **Non-image files.** Only image files are checked. PDFs in the folder are listed as skipped.
+
+**PaddleOCR-VL (optional second reader, local).** `vl_reader.py` reads forms with the
+PaddleOCR-VL 1.6 document model (Apache-2.0) on the CPU, in its own environment because
+PaddlePaddle has no Python 3.14 build:
+
+```
+py -3.14 -m venv .venv-vl
+.venv-vl\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cpu
+.venv-vl\Scripts\pip install "transformers>=5" accelerate pillow pypdfium2 numpy pyyaml openpyxl
+.venv-vl\Scripts\python vl_reader.py --forms 1 5       # caches cache\declarations\<file>.vl.json
+python check_declarations.py --reader vl               # use those answers where complete
+```
+
+It runs in float32 with the generation cache on (both matter: about 5x and 50x faster), but
+still takes about 2–5 minutes per page on a laptop CPU, so use it only on forms worth a second
+reading. On the first forms tried it agreed with RapidOCR on 99.8% of name words.

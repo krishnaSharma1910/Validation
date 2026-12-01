@@ -347,6 +347,15 @@ class SarvamTests(unittest.TestCase):
         self.assertFalse(off.read(self.telugu_form(), self.pdf))
         self.assertIn("off", off.stopped)
 
+    def test_page_budget(self):
+        fake = FakeSarvam(self.LIST)
+        sv = cd.SarvamReader(sarvam_cfg(), self.dir, limit=10, client=fake, max_pages=1)
+        a, b = self.telugu_form(), self.telugu_form()
+        self.assertTrue(sv.read(a, self.pdf))
+        self.assertFalse(sv.read(b, self.dir / "other.pdf"))
+        self.assertEqual((fake.calls, sv.held), (1, 1))
+        self.assertIn("page budget", " ".join(b.notes))
+
     def test_out_of_credit_stops(self):
         err = Exception("payment required")
         err.status_code = 402
@@ -373,6 +382,56 @@ class SarvamTests(unittest.TestCase):
         head = [c.value for c in wb["Forms"][1]]
         self.assertEqual(wb["Forms"].cell(2, head.index("Read by") + 1).value, "Sarvam")
         wb.close()
+
+
+class VLTests(unittest.TestCase):
+    """PaddleOCR-VL answers (OTSL tables), synthetic, in the format the model returns."""
+
+    @staticmethod
+    def table(rows):
+        return "".join("".join(f"<fcel>{c}" if c else "<ecel>" for c in r) + "<nl>"
+                       for r in rows)
+
+    def test_parse(self):
+        rows = cd.parse_vl_table("<fcel>Sr No<fcel>Name<lcel><nl><fcel>1<fcel>Asha<ecel><nl>")
+        self.assertEqual(rows, [["Sr No", "Name", ""], ["1", "Asha", ""]])
+
+    def test_apply_and_match(self):
+        page1 = self.table([["Declaration form", "", "", ""],                 # title row
+                            ["Sr No", "Beneficiary Name", "Contact No", "Scheme Name"],
+                            ["1", "Asha Testname", ph(21), "Pension Scheme"],
+                            ["2", "Ravi Fakename", ph(22), "Ration Card"]])
+        page2 = self.table([["3", "Meena Samplekumari", ph(23), "Labour Card"],  # no header
+                            ["", "Total", "", ""]])
+        data = {"pages": [{"page": 1, "prompt": "Table Recognition:", "text": page1},
+                          {"page": 2, "prompt": "Table Recognition:", "text": page2}]}
+        ff = cd.apply_vl(form(), data, CFG)
+        self.assertEqual((ff.kind, ff.read_by, ff.script, len(ff.rows)),
+                         ("list", "PaddleOCR-VL", "english", 3))
+        self.assertEqual(ff.rows[2].page, 2)
+        self.assertIn("phone", ff.columns_found)
+        res = cd.match_rows([xrow(1, "Asha Testname", ph(21)),
+                             xrow(2, "Meena Samplekumari", ph(23), "Labour Card")],
+                            ff, CFG, TODAY)
+        self.assertEqual([r.status for r in res], ["Found", "Found"])
+        self.assertEqual(res[1].result, "PASS")
+
+    def test_letter_text_page(self):
+        data = {"pages": [{"page": 1, "prompt": "OCR:", "text":
+                           "Date: 12/08/2026\nWe certify that 25 beneficiaries were supported."
+                           "\nYours faithfully\nField Coordinator"}]}
+        ff = cd.apply_vl(form(kind="not_checked"), data, CFG)
+        self.assertEqual((ff.kind, ff.letter["declared_count"], ff.letter["signed"]),
+                         ("letter", 25, True))
+
+    def test_answer_needs_every_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "SYNTH9.png"
+            png.write_bytes(b"x")
+            self.assertIsNone(cd.vl_answer(Path(tmp), png))
+            (Path(tmp) / "SYNTH9.vl.json").write_text(
+                '{"pages": [{"page": 1, "prompt": "OCR:", "text": "x"}]}', encoding="utf-8")
+            self.assertIsNotNone(cd.vl_answer(Path(tmp), png))
 
 
 class TranslitTests(unittest.TestCase):

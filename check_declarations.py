@@ -552,6 +552,95 @@ class Reader:
         return ff
 
 
+# ================================================================ PaddleOCR-VL (local)
+
+_VL_CELL = re.compile(r"<(fcel|ecel|lcel|ucel|xcel)>([^<]*)")
+
+
+def parse_vl_table(text: str) -> list[list[str]]:
+    """PaddleOCR-VL table answer (OTSL: <fcel>text = cell, <ecel> = empty cell,
+    <lcel>/<ucel>/<xcel> = continuation of a merged cell, <nl> = end of row)
+    -> rows of cell texts. Merged-cell continuations become empty cells."""
+    rows = []
+    for line in text.split("<nl>"):
+        cells = [(t.strip() if k == "fcel" else "") for k, t in _VL_CELL.findall(line)]
+        if any(cells):
+            rows.append(cells)
+    return rows
+
+
+def vl_header(row: list[str], columns: dict) -> dict[int, str]:
+    """Cell index -> column name, if this row looks like the table's header row
+    (at least 2 different columns recognised, one of them name or phone)."""
+    found: dict[int, str] = {}
+    for i, cell in enumerate(row):
+        words = re.sub(r"\s+", " ", cell.lower()).strip()
+        best, best_r = None, 0.0
+        for col, spec in columns.items():
+            for kw in spec.get("header", []):
+                r = difflib.SequenceMatcher(None, words, kw.lower()).ratio()
+                if r > best_r:
+                    best, best_r = col, r
+        if best and best_r >= 0.7 and best not in found.values():
+            found[i] = best
+    cols = set(found.values())
+    return found if len(cols) >= 2 and cols & {"name", "phone"} else {}
+
+
+def apply_vl(ff: FormFile, data: dict, cfg: dict) -> FormFile:
+    """Fill a form from cached PaddleOCR-VL answers (vl_reader.py), exactly as read."""
+    columns = cfg["form_columns"]
+    pages = sorted(data.get("pages", []), key=lambda p: p["page"])
+    ff.rows, ff.lines, ff.line_mode = [], [], False
+    ff.pages = len(pages)
+    mapping: dict[int, str] = {}
+    width = 0
+    for pg in pages:
+        p = pg["page"]
+        if pg.get("prompt") != "Table Recognition:":
+            ff.lines += [(p, t.strip()) for t in pg.get("text", "").splitlines() if t.strip()]
+            continue
+        for cells in parse_vl_table(pg.get("text", "")):
+            ff.lines.append((p, " ".join(c for c in cells if c)))
+            head = vl_header(cells, columns)
+            if head:
+                mapping, width = head, len(cells)
+                continue
+            if not mapping or len(cells) < max(2, width - 2):
+                continue                                  # title lines, totals, stray text
+            row = {mapping[i]: c for i, c in enumerate(cells) if i in mapping and c}
+            if len(row) < cfg["min_cells_per_row"] or not (row.get("name") or row.get("phone")):
+                continue
+            ff.rows.append(FormRow(p, row, None, len(ff.rows) + 1))
+    ff.columns_found = sorted({c for fr in ff.rows for c in fr.cells})
+    from translit import script_share
+    text = " ".join(t for _, t in ff.lines)
+    shares = {s: script_share(text, s) for s in ("devanagari", "tamil", "telugu", "kannada",
+                                                 "malayalam", "bengali", "gujarati")}
+    best = max(shares, key=shares.get)
+    ff.script = best if shares[best] >= cfg["indic"]["min_script_share"] else "english"
+    ff.kind = "list" if ff.rows else "letter"
+    ff.read_by, ff.skip_reason = "PaddleOCR-VL", ""
+    ff.letter = read_letter(ff.lines, cfg["letter"], cfg["matching"]["dob_formats"])
+    hit = sum(bool(pg.get("hit_limit")) for pg in pages)
+    ff.notes.append(f"read by PaddleOCR-VL: {len(pages)} pages, {len(ff.rows)} rows"
+                    + (f", {hit} page(s) cut off at the length limit" if hit else ""))
+    return ff
+
+
+def vl_answer(cache_dir: Path, path: Path) -> dict | None:
+    """The cached PaddleOCR-VL answer for a file, if every page has been read."""
+    c = cache_dir / f"{path.stem}.vl.json"
+    if not c.is_file():
+        return None
+    data = json.loads(c.read_text(encoding="utf-8"))
+    n = 1
+    if path.suffix.lower() == ".pdf":
+        import pypdfium2 as pdfium
+        n = len(pdfium.PdfDocument(str(path)))
+    return data if len({p["page"] for p in data.get("pages", [])}) >= n else None
+
+
 # ================================================================ Sarvam (cloud)
 
 _TEXT = {"type": "string"}
@@ -615,8 +704,10 @@ class SarvamReader:
     zero_retention_set are both true. Every answer is cached locally (gitignored),
     so a form is never sent twice. Nothing it reads is printed."""
 
-    def __init__(self, cfg: dict, cache_dir: Path, limit: int | None = None, client=None):
+    def __init__(self, cfg: dict, cache_dir: Path, limit: int | None = None, client=None,
+                 max_pages: int | None = None):
         self.cfg, self.scfg = cfg, cfg["sarvam"]
+        self.max_pages = max_pages        # page budget for this run (about Rs 1 per page)
         self.cache_dir = cache_dir
         self.limit = self.scfg["max_forms_per_run"] if limit is None else limit
         self._client = client
@@ -685,6 +776,10 @@ class SarvamReader:
             if self.sent >= self.limit:
                 self.held += 1
                 ff.notes.append(f"Sarvam: not sent (limit of {self.limit} forms per run)")
+                return False
+            if self.max_pages is not None and self.pages + max(1, ff.pages) > self.max_pages:
+                self.held += 1
+                ff.notes.append(f"Sarvam: not sent (page budget of {self.max_pages} reached)")
                 return False
             try:
                 data = self.fetch(path)
@@ -1212,7 +1307,8 @@ def load_files(files_csv: Path, base: Path) -> dict[int, FormFile]:
 
 def run_check(dcfg: dict, check_cfg: dict, base: Path, limit: int | None = None,
               use_cache: bool = True, progress=None, today: date | None = None,
-              sarvam: SarvamReader | None = None, sarvam_plan: list | None = None):
+              sarvam: SarvamReader | None = None, sarvam_plan: list | None = None,
+              reader_kind: str = "rapidocr", sarvam_forms: set | None = None):
     """Read the forms and match the Excel rows. Returns (files, results).
     `progress(i, n, kind)` is called per form (the CLI prints it; counts only).
     Forms the local OCR can't handle go to `sarvam` if given; with `sarvam_plan`
@@ -1238,18 +1334,26 @@ def run_check(dcfg: dict, check_cfg: dict, base: Path, limit: int | None = None,
         else:
             reader = reader or Reader(check_cfg, base / check_cfg["cache_dir"])
             try:
-                reader.read(ff, path, use_cache)
+                vl = vl_answer(base / check_cfg["cache_dir"], path)                     if reader_kind == "vl" else None
+                if vl is not None:
+                    apply_vl(ff, vl, check_cfg)
+                else:
+                    reader.read(ff, path, use_cache)
+                    if reader_kind == "vl":
+                        ff.notes.append("PaddleOCR-VL answer not ready: RapidOCR used")
             except Exception as exc:                      # never echo: may hold a path
                 ff.kind = "unreadable"
                 ff.notes.append(f"could not read the file ({type(exc).__name__})")
             done += 1
-            if wants_sarvam(ff, check_cfg):
+            if wants_sarvam(ff, check_cfg) or (sarvam_forms and ff.index in sarvam_forms
+                                               and ff.kind in ("list", "letter")):
                 if sarvam_plan is not None:
                     sarvam_plan.append((ff, path))
                 elif sarvam is not None:
                     sarvam.read(ff, path, use_cache)
         if progress:
-            progress(n, len(todo), ff.kind + (" (Sarvam)" if ff.read_by == "Sarvam" else ""))
+            progress(n, len(todo), ff.kind + (f" ({ff.read_by})" if ff.read_by != "RapidOCR"
+                                              else ""))
     results: list[RowResult] = []
     for ff in files.values():
         results += match_rows(by_file.get(ff.file_id, []), ff, check_cfg, today)
@@ -1444,12 +1548,19 @@ def main(argv=None) -> int:
     ap.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     ap.add_argument("--limit", type=int, metavar="N", help="read at most N forms")
     ap.add_argument("--no-cache", action="store_true", help="re-run OCR on every form")
+    ap.add_argument("--reader", choices=["rapidocr", "vl"], default="rapidocr",
+                    help="vl: use PaddleOCR-VL answers from vl_reader.py where every page is "
+                         "done (RapidOCR otherwise)")
     ap.add_argument("--sarvam-dry-run", action="store_true",
                     help="list how many forms and pages would go to Sarvam, with the cost; "
                          "sends nothing")
     ap.add_argument("--sarvam-limit", type=int, metavar="N",
                     help="send at most N forms to Sarvam this run "
                          "(default declaration_check.sarvam.max_forms_per_run)")
+    ap.add_argument("--sarvam-forms", type=int, nargs="+", metavar="N",
+                    help="also send these form numbers to Sarvam, even if RapidOCR read them")
+    ap.add_argument("--sarvam-max-pages", type=int, metavar="N",
+                    help="stop sending to Sarvam once N pages are used this run")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     base = args.config.resolve().parent
@@ -1468,9 +1579,12 @@ def main(argv=None) -> int:
             print("Sarvam is enabled but declaration_check.sarvam.zero_retention_set is false: "
                   "set data retention to zero in the Sarvam workspace first. Nothing was sent.")
             return 2
-        sarvam = SarvamReader(ccfg, base / ccfg["cache_dir"], args.sarvam_limit)
+        sarvam = SarvamReader(ccfg, base / ccfg["cache_dir"], args.sarvam_limit,
+                              max_pages=args.sarvam_max_pages)
     files, results = run_check(dcfg, ccfg, base, args.limit, not args.no_cache,
-                               progress=progress, sarvam=sarvam, sarvam_plan=plan)
+                               progress=progress, sarvam=sarvam, sarvam_plan=plan,
+                               reader_kind=args.reader,
+                               sarvam_forms=set(args.sarvam_forms or []))
     if plan is not None:
         cache = SarvamReader(ccfg, base / ccfg["cache_dir"], 0)
         cached = sum(cache.cache_path(p).is_file() for _, p in plan)
@@ -1483,7 +1597,8 @@ def main(argv=None) -> int:
               + ("on." if scfg.get("enabled") and scfg.get("zero_retention_set") else "off."))
         return 0
     summary = summarise(files, results, ccfg, sarvam)
-    out = base / ccfg["reports_dir"] / f"declarations_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+    out = base / ccfg["reports_dir"] / (f"declarations_{datetime.now():%Y%m%d_%H%M%S}"
+                                        + ("_vl" if args.reader == "vl" else "") + ".xlsx")
     write_report(files, results, ccfg, out, summary)
     for k, v in summary[1:]:
         print(f"{k}: {v}")

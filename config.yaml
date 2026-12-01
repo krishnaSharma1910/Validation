@@ -388,3 +388,9 @@ declaration_check:
     timeout_seconds: 300
     poll_seconds: 3
     min_result: FLAG           # not measured yet: Sarvam rows are never PASS
+  # PaddleOCR-VL (local document model, Apache-2.0) for check_declarations.py --reader vl.
+  # vl_reader.py runs it in .venv-vl and caches each page as <file>.vl.json in cache_dir.
+  vl:
+    max_pixels: 2000000        # pages are shrunk to at most this many pixels (about A4 at 145 dpi)
+    max_new_tokens: 6000       # longest answer per page (a 40-row table is about 2,500)
+    threads:                   # empty: PyTorch's default (all cores)

@@ -44,3 +44,6 @@ manifest_template.csv
 
 # personal Claude Code settings (each person keeps their own)
 .claude/settings.local.json
+
+# PaddleOCR-VL environment (PyTorch + transformers)
+.venv-vl/
