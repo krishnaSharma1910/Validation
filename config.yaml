@@ -379,7 +379,7 @@ declaration_check:
   # or Akshit turns it on). Key: SARVAM_API_KEY in .env. Answers are cached in cache_dir
   # as <file>.sarvam.json, so a form is never sent twice.
   sarvam:
-    enabled: false
+    enabled: true
     zero_retention_set: false  # set true only after setting data retention to zero in Sarvam
     route: [indic, skipped]    # forms read in an Indian script; forms skipped as unreadable
     max_forms_per_run: 1       # safety cap per run; --sarvam-limit N overrides
