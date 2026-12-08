@@ -260,7 +260,7 @@ class FakeSarvam:
 
 def sarvam_cfg(**over):
     c = copy.deepcopy(CFG)
-    c["sarvam"].update({"enabled": True, "zero_retention_set": True, "poll_seconds": 0,
+    c["sarvam"].update({"enabled": True, "retention_confirmed": True, "poll_seconds": 0,
                         **over})
     return c
 
@@ -343,7 +343,7 @@ class SarvamTests(unittest.TestCase):
         ff = self.telugu_form()
         self.assertFalse(sv.read(ff, self.pdf))
         self.assertEqual((fake.calls, sv.held, ff.read_by), (0, 1, "RapidOCR"))
-        off = cd.SarvamReader(sarvam_cfg(zero_retention_set=False), self.dir)
+        off = cd.SarvamReader(sarvam_cfg(retention_confirmed=False), self.dir)
         self.assertFalse(off.read(self.telugu_form(), self.pdf))
         self.assertIn("off", off.stopped)
 

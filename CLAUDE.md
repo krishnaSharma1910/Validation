@@ -51,6 +51,17 @@ Two parts:
     local machine. No data is sent to any cloud AI, browser agent or third party. The console
     shows counts only, never links or IDs. A pipeline script may call this helper, but the
     checkers themselves still never download.
+  - *Exception: benefit proof files (allowed by the maintainer, 2 Dec 2026).* The files linked in
+    the **Benefit Received Proof** column of the partner workbooks given to the tools (found by
+    its header) may be downloaded by plain HTTPS from the maintainer's own machine, from the
+    hosts listed in `benefit_proof.allowed_hosts` only (SWASTI's mForm app and its Amazon S3
+    storage, and, allowed by the maintainer on 7 Dec 2026, Google Drive files shared as "anyone
+    with the link", fetched the same no-login way as declaration forms). No cookies, credentials or tokens are sent, and a login page, access request or
+    block is recorded (`no_access`) and never worked around. Files are saved straight into a
+    gitignored folder; the console shows counts only, never links or IDs. These files may be
+    read with RapidOCR, and with Sarvam once a maintainer approves the cost. A Claude session
+    may open a few of them when a maintainer asks, to describe what kind of document they are
+    and which fields they hold, without repeating any names, numbers or other personal values.
 - **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. A
   key or account that Krishna or Akshit gives (e.g. by putting it in their `.env` and saying to
   use it) counts as given. If something needs a login, stop and ask. API keys live only in

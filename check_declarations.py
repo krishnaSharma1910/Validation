@@ -105,6 +105,7 @@ class ExcelRow:
     scheme: str = ""
     dob: object = None
     phone: str = ""
+    facilitator: str = ""
 
 
 @dataclass
@@ -454,6 +455,9 @@ class Reader:
         transliterate for matching and classify it like any form. Returns None when
         no Indian script does better (the caller keeps or skips the English reading);
         a skipped FormFile when the script is found but reads too poorly."""
+        if not self.cfg["indic"].get("enabled", True):
+            ff.skip_reason = "not English (English-only run): left for Sarvam"
+            return None
         from doc_extract import _Piece
         from translit import script_share, to_latin
         h = self.cfg["indic"]
@@ -701,7 +705,7 @@ def wants_sarvam(ff: FormFile, cfg: dict) -> bool:
 class SarvamReader:
     """Reads a declaration form with Sarvam Document AI. This sends the file to
     Sarvam's cloud, so it is used only when declaration_check.sarvam.enabled and
-    zero_retention_set are both true. Every answer is cached locally (gitignored),
+    retention_confirmed are both true. Every answer is cached locally (gitignored),
     so a form is never sent twice. Nothing it reads is printed."""
 
     def __init__(self, cfg: dict, cache_dir: Path, limit: int | None = None, client=None,
@@ -719,9 +723,9 @@ class SarvamReader:
 
     def client(self):
         if self._client is None:
-            if not (self.scfg.get("enabled") and self.scfg.get("zero_retention_set")):
+            if not (self.scfg.get("enabled") and self.scfg.get("retention_confirmed")):
                 raise SarvamStop("Sarvam is off (declaration_check.sarvam.enabled and "
-                                 "zero_retention_set must both be true)")
+                                 "retention_confirmed must both be true)")
             from doc_extract import _load_env_key
             key = _load_env_key("SARVAM_API_KEY")
             if not key:
@@ -965,7 +969,8 @@ def load_excel_rows(rows_csv: Path, base: Path, fields: dict) -> list[ExcelRow]:
                 out.append(ExcelRow(wb_name, file, sheet, i, link["file_id"],
                                     str(get("name") or "").strip(),
                                     str(get("scheme") or "").strip(), get("dob"),
-                                    norm_phone(get("phone"))))
+                                    norm_phone(get("phone")),
+                                    str(get("facilitator") or "").strip()))
         wb.close()
     return out
 
@@ -1557,6 +1562,11 @@ def main(argv=None) -> int:
     ap.add_argument("--sarvam-limit", type=int, metavar="N",
                     help="send at most N forms to Sarvam this run "
                          "(default declaration_check.sarvam.max_forms_per_run)")
+    ap.add_argument("--english-only", action="store_true",
+                    help="read English forms only: forms that don't read as English are skipped "
+                         "(left for Sarvam) instead of trying the Indian-script models")
+    ap.add_argument("--no-sarvam", action="store_true",
+                    help="local reading only: never send to Sarvam and ignore its cached answers")
     ap.add_argument("--sarvam-forms", type=int, nargs="+", metavar="N",
                     help="also send these form numbers to Sarvam, even if RapidOCR read them")
     ap.add_argument("--sarvam-max-pages", type=int, metavar="N",
@@ -1572,12 +1582,16 @@ def main(argv=None) -> int:
         print(f"[{i}/{n}] {kind}", flush=True)
 
     sarvam, plan = None, None
-    if args.sarvam_dry_run:
+    if args.english_only:
+        ccfg["indic"]["enabled"] = False
+    if args.no_sarvam:
+        pass
+    elif args.sarvam_dry_run:
         plan = []
     elif scfg.get("enabled"):
-        if not scfg.get("zero_retention_set"):
-            print("Sarvam is enabled but declaration_check.sarvam.zero_retention_set is false: "
-                  "set data retention to zero in the Sarvam workspace first. Nothing was sent.")
+        if not scfg.get("retention_confirmed"):
+            print("Sarvam is enabled but declaration_check.sarvam.retention_confirmed is false: "
+                  "check the Sarvam workspace's data retention setting first. Nothing was sent.")
             return 2
         sarvam = SarvamReader(ccfg, base / ccfg["cache_dir"], args.sarvam_limit,
                               max_pages=args.sarvam_max_pages)
@@ -1594,7 +1608,7 @@ def main(argv=None) -> int:
               f"{cached} already cached, {len(plan) - cached} to send "
               f"({pages} pages, about Rs {pages * scfg['rupees_per_page']:.2f}). "
               f"Per-run limit: {limit} forms. Sarvam is "
-              + ("on." if scfg.get("enabled") and scfg.get("zero_retention_set") else "off."))
+              + ("on." if scfg.get("enabled") and scfg.get("retention_confirmed") else "off."))
         return 0
     summary = summarise(files, results, ccfg, sarvam)
     out = base / ccfg["reports_dir"] / (f"declarations_{datetime.now():%Y%m%d_%H%M%S}"

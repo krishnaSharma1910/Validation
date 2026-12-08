@@ -488,8 +488,8 @@ probably handwritten. There is no Malayalam or Bengali model.
 can be read by Sarvam Document AI instead (`declaration_check.sarvam`). It returns each person's
 name in English letters and in its own script, plus phone, scheme and DOB. For letters it returns
 the date, the declared count and whether the letter is signed. This sends the form file (under a
-neutral name) to Sarvam, so it runs only when both `enabled` and `zero_retention_set` are true.
-Turn on `zero_retention_set` only after setting data retention to zero in the Sarvam workspace.
+neutral name) to Sarvam, so it runs only when both `enabled` and `retention_confirmed` are true.
+Turn on `retention_confirmed` only after checking the Sarvam workspace's data retention setting (zero, or Sarvam's default of about 45 days, as the maintainer chooses).
 The key goes in `.env` as `SARVAM_API_KEY`.
 
 ```
