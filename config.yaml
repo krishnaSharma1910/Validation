@@ -127,6 +127,11 @@ checks:
     # Only boxes at least this many times taller than wide. Without it (23 Nov, 21 pilot photos)
     # 6 of 8 dropped boxes were real seated students whose box started at a tile edge.
     fragment_min_aspect: 1.5
+    # Sideways photos: scene turned 90° while the GPS stamp is upright (no EXIF rotation), so the
+    # detectors miss almost everyone (15 Dec, Swasti: 6 faces upright vs 23 turned). Faces are
+    # counted at 0/90/270°; a turned version is used when it has >= factor x the faces and
+    # >= min_faces. Checked per photo, so changing this does not throw away cached counts.
+    orientation: {enabled: true, min_faces: 3, factor: 2.0}
     # Double-box fix: tiling sometimes gives one front-row person a full-body box
     # plus a separate head-and-shoulders box. When on, a "person only" box (no face
     # matched) lying more than nested_box_overlap inside another person's box is
@@ -211,3 +216,50 @@ documents:
     report_period:
       status: FLAG
       period_if_missing: null            # e.g. "May to August" when no period is printed
+
+# ---------------------------------------------------------------- Swasti / ICICI geotag review
+# Settings for swasti_review.py only; the other tools never read this section.
+swasti:
+  workbook: "real data/DA_Format_FY26-27_Swasti_ICICI Foundation.xlsx"
+  photos_dir: "real data/MIS_SWASTI"      # the district ZIPs, extracted here
+  link_marker: "MIS_SWASTI/"              # link path after this = file path inside photos_dir
+  main_sheet: "Digital Awareness_BPS"     # one row per learner; links on each batch's first row
+  working_sheet: "Working Sheet"          # tool columns are appended here, in a copy
+  header_row: 1
+  first_data_row: 9
+  columns:                                # header names in the main sheet (spaces trimmed)
+    batch: Batch Number
+    date: Date of Training
+    pin: PIN Code
+    panchayat: Panchayat
+    gender: Gender
+    unique_id: Beneficiary Unique id
+  sides:                                  # side -> header of its photo-link column
+    Front: Geotagged Pictures Front Side
+    Back: Geotagged Pictures Back Side
+    Left: Geotagged Pictures Left Side
+    Right: Geotagged Pictures Right Side
+  manual_columns:                         # Working Sheet row-2 headers of the reviewer's verdicts
+    Front: [Geotag Front Side, Geotag Front Remarks]
+    Back: [Geotag Back Side, Geotag Back Remarks]
+    Left: [Geotag Left Side, Geotag Left Remarks]
+    Right: [Geotag Right Side, Geotag Right Remarks]
+  checks:
+    time_window: ["07:00", "20:00"]       # stamp time must fall inside (inclusive)
+    pin_match: any_learner                # stamp PIN matches if equal to any learner's PIN in the batch
+                                          # (16 batches have more than one); "most_common" = stricter
+    trainers_in_photo: 1                  # subtracted from the people counted
+    # Headcount Match: people counted within max(people, share x learners) of the learners, either
+    # way (30 learners: 27-33). Set 15 Dec by Krishna; the tool is within +-3 of exact hand counts on
+    # 16/21 pilot photos, so +-1 measured mostly tool error. More than learners is a Mismatch for now.
+    headcount_tolerance_people: 3
+    headcount_tolerance_share: 0.10
+    partial_view_below: 0.70              # a headcount Mismatch under 70% of learners is worded "partial view"
+    side_max_distance_m: 200              # a side further than this from the other three = flagged
+    side_max_time_gap_h: 3                # a side taken this long from the other three = flagged
+    # Two sides "from the same camera position": ORB points (stamp band ignored) that fit one
+    # transform. Crops/copies score 100+ (duplicates.feature_min_inliers). Not measured yet for
+    # re-shot photos from one spot. 60 flagged ordinary sides of one small room as "same position";
+    # raised to 150 on 15 Dec (Krishna) after the step-4 comparison with the reviewer.
+    side_same_position_inliers: 150
+    # Copies of a photo in OTHER batches are listed under "check:" in the remark, not a Mismatch (15 Dec).

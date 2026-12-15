@@ -676,10 +676,12 @@ def check_one(r: PhotoResult, batches: dict[str, Batch], cfg: dict, reader: "Sta
     r.exif = read_exif(r.path)
     r.checks["exif"] = check_exif(r.stamp, r.exif, cfg)
 
-    exclude = detector.exclude_rects(img.size, r.stamp.box)
-    r.headcount = hc = detector.count(img, exclude)
+    hc, exclude, img, angle = detector.count_photo(img, r.stamp.box, r.stamp.status != "not found")
+    r.headcount = hc
     r.headcount_confidence = headcount_confidence(hc, cfg)
     r.checks["headcount"] = check_headcount(hc, batch, cfg)
+    if angle:
+        r.checks["headcount"].reason += f" Photo content was sideways; counted turned {angle}°."
     expected, _ = expected_headcount(batch, cfg)
     header = (f"{r.photo_file} | batch {r.batch_number or '-'} | counted {hc.combined_count}"
               f" (faces {hc.face_count}, persons {hc.body_count})"

@@ -135,8 +135,8 @@ def main() -> None:
             print(f"[{i}/{len(rows)}] {name}  NOT FOUND")
             continue
         img = open_photo(path)
-        exclude = det.exclude_rects(img.size, reader.read(img).box)
-        hc = det.count(img, exclude)
+        st = reader.read(img)
+        hc, exclude, img, _ = det.count_photo(img, st.box, st.status != "not found")
         mm, mf, mu = hc.gender_count("male"), hc.gender_count("female"), hc.gender_count("unknown")
         annotated = ann_dir / f"{path.stem}_annotated.jpg"
         det.annotate(img, hc, exclude, f"{name} | Excel male {rm}, female {rf} | model male {mm}, female {mf}, "

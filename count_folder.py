@@ -57,7 +57,7 @@ def cloud_only(path: Path) -> bool:
 def settings_key(cfg: dict) -> str:
     """Fingerprint of everything that changes a count: the headcount and OCR settings and the
     model files (name and size). A cached count is reused only when this matches."""
-    hc = cfg["checks"]["headcount"]
+    hc = {k: v for k, v in cfg["checks"]["headcount"].items() if k != "orientation"}  # checked per photo
     models = Path(cfg["paths"]["models_dir"])
     files = [hc["face_model"], hc["person_model"]] + ([hc["gender"]["model"]] if hc["gender"]["enabled"] else [])
     sizes = {f: (models / f).stat().st_size if (models / f).is_file() else None for f in files}
@@ -105,8 +105,10 @@ class CountCache:
     def get(self, sha: str) -> dict | None:
         return self.entries.get(sha)
 
-    def put(self, sha: str, hc: HeadcountResult, exclude: list, stamp_found: bool) -> None:
+    def put(self, sha: str, hc: HeadcountResult, exclude: list, stamp_found: bool, angle: int = 0,
+            checks: str = "") -> None:
         e = {"sha256": sha, "settings": self.key, "counted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+             "angle": angle, "checks": checks,
              "faces": hc.faces, "bodies": hc.bodies, "ignored": hc.ignored, "exclude": exclude,
              "people": [_person_dict(p) for p in hc.people], "nested": [_person_dict(p) for p in hc.nested],
              "stamp_found": stamp_found}
@@ -119,6 +121,37 @@ class CountCache:
         hc = HeadcountResult(_tuples(e["faces"]), _tuples(e["bodies"]), [_person(d) for d in e["people"]],
                              _tuples(e["ignored"]), [_person(d) for d in e["nested"]])
         return hc, _tuples(e["exclude"])
+
+
+def per_photo_checks(cfg: dict) -> str:
+    """Version of the per-photo decisions a cached count must have been made with: the stamp-area
+    rule for photos without a stamp (15 Dec) and the sideways-photo settings. An entry made
+    without them is re-checked (and re-counted only if the outcome changes)."""
+    o = cfg["checks"]["headcount"].get("orientation") or {}
+    return "nostamp-v1|" + json.dumps(o, sort_keys=True)
+
+
+def cached_or_count(cache: "CountCache", sha: str, img, det: HeadcountDetector, stamp_box, stamp_seen: bool,
+                    checks: str, recount: bool = False):
+    """(hc, exclude, image the boxes refer to, angle, from_cache). Reuses the cached count unless the
+    stamp-area rule or the orientation would now come out differently."""
+    hit = None if recount else cache.get(sha)
+    if hit and hit.get("checks") == checks:
+        hc, exclude = CountCache.restore(hit)
+        angle = hit.get("angle", 0)
+        return hc, exclude, HeadcountDetector.turn(img, det.exclude_rects(img.size, stamp_box, stamp_seen), angle)[0], angle, hit
+    if hit:  # counted before these checks existed: does anything change?
+        hc, exclude = CountCache.restore(hit)
+        want = det.exclude_rects(img.size, stamp_box, stamp_seen)
+        angle = det.orientation(img)
+        if angle == 0 and [tuple(r) for r in want] == [tuple(r) for r in exclude]:
+            cache.put(sha, hc, exclude, hit["stamp_found"], 0, checks)       # same result; remember it was checked
+            return hc, exclude, img, 0, hit
+        hc, exclude, used, angle = det.count_photo(img, stamp_box, stamp_seen, angle)
+    else:
+        hc, exclude, used, angle = det.count_photo(img, stamp_box, stamp_seen)
+    cache.put(sha, hc, exclude, stamp_box is not None, angle, checks)
+    return hc, exclude, used, angle, None
 
 
 def folders(photo: Path, root: Path) -> tuple[str, str]:
@@ -155,6 +188,7 @@ def main():
 
     reader, det = None, HeadcountDetector(cfg, cfg["paths"]["models_dir"])
     cache = CountCache(args.cache, settings_key(cfg))
+    checks = per_photo_checks(cfg)
     from_cache = 0
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -181,20 +215,23 @@ def main():
             logging.info("[%d/%d] %s: could not open", i, len(photos), path.name)
             continue
         hit = None if args.recount else cache.get(sha)
-        if hit:
+        if hit and hit.get("checks") == checks:
             hc, exclude = CountCache.restore(hit)
-            stamp_found = hit["stamp_found"]
+            stamp_found, angle = hit["stamp_found"], hit.get("angle", 0)
+            img = HeadcountDetector.turn(img, [], angle)[0]
             from_cache += 1
         else:
             reader = reader or StampReader(cfg)
             st = reader.read(img)
-            exclude = det.exclude_rects(img.size, st.box)
-            hc = det.count(img, exclude)
+            hc, exclude, img, angle, hit = cached_or_count(cache, sha, img, det, st.box, st.status != "not found",
+                                                           checks, args.recount)
             stamp_found = st.box is not None
-            cache.put(sha, hc, exclude, stamp_found)
+            from_cache += hit is not None
         row[3:10] = [hc.combined_count, hc.gender_count("male"), hc.gender_count("female"),
                      hc.gender_count("unknown"), hc.face_count, hc.body_count, headcount_confidence(hc, cfg)]
         notes = [] if stamp_found else ["No GPS stamp found (counted the whole image)."]
+        if angle:
+            notes.append(f"Photo content was sideways; counted turned {angle}°.")
         if hit:
             notes.append(f"From cache (counted {hit['counted_at']} with the same settings).")
         row[10] = " ".join(notes)

@@ -103,6 +103,7 @@ How a change happens:
 | `evaluate_headcount.py` | Headcount accuracy harness, reviewer CSV merge, a/b/c comparison, `--set` overrides |
 | `count_folder.py` | Headcount + male/female for every photo in a folder (e.g. an unzipped SharePoint month folder); Excel + local HTML page |
 | `evaluate_gender.py` | Male/female split accuracy against an Excel's male/female columns; review CSV with `verified_male/female` |
+| `swasti_review.py` | Geotag review of a programme workbook (Swasti / ICICI): links to photos, per-side verdicts, tool columns in a verified copy, accuracy vs the reviewer |
 | `tools/fetch_from_links.py` | One-off helper: downloads the photos linked in a worksheet via Microsoft Graph with the user's own login (see the SharePoint exception) |
 | `doc_extract.py` | Document engine adapter: `local` (RapidOCR + table rebuild) and `sarvam` (disabled) |
 | `check_documents.py` | Document checks, Excel report, `--reference` accuracy |

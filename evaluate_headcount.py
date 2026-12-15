@@ -336,17 +336,17 @@ def main():
             continue
         t0 = time.perf_counter()
         img = open_photo(path)
-        stamp_box = reader.read(img).box  # OCR only to locate the stamp, shared by all settings
+        st = reader.read(img)  # OCR only to locate the stamp, shared by all settings
+        stamp_box, stamp_seen = st.box, st.status != "not found"
         row.ocr_seconds = time.perf_counter() - t0
         parts = []
         for t, k in zip(tiles_list, keys):
             det = detectors[k]
             t1 = time.perf_counter()
-            exclude = det.exclude_rects(img.size, stamp_box)
-            hc = det.count(img, exclude)
+            hc, exclude, shown, _ = det.count_photo(img, stamp_box, stamp_seen)
             diff = hc.combined_count - row.ref_count
             annotated = reports_dir / "annotated" / out.stem / k / f"{path.stem}_annotated.jpg"
-            det.annotate(img, hc, exclude, f"{row.photo_file} | {ref_label.lower()} {row.ref_count} | counted "
+            det.annotate(shown, hc, exclude, f"{row.photo_file} | {ref_label.lower()} {row.ref_count} | counted "
                          f"{hc.combined_count} (faces {hc.face_count}, persons {hc.body_count}) | "
                          f"difference {diff:+d} | {setting_label(t)}", annotated)
             row.results[k] = Result(hc.face_count, hc.body_count, hc.combined_count,

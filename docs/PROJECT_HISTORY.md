@@ -15,6 +15,8 @@ Up to date as of 20 Nov 2026. It contains counts and results only, never persona
 | 20 Nov | `0aa4466` | Akshit: rule exception for a one-off Google Drive download helper for declaration forms (read-only, tokens in `.env`) |
 | 20 Nov | `1df0093` | CLAUDE.md: Krishna and Akshit can each commit, push, merge and change rules, keeping the other informed |
 | 16 Nov | `7aa989a` | Document reader: engine adapter (local + Sarvam, disabled), panchayat report checks, accuracy against a reference |
+| 24 Nov | (krishna/swasti-geotag-review) | SharePoint photo-link helper `tools/fetch_from_links.py` (own Microsoft login, read-only); rule exception in CLAUDE.md |
+| 15 Dec | (krishna/swasti-geotag-review) | `swasti_review.py`: geotag review of a programme workbook; headcount fixes for photos with no stamp and sideways photos |
 
 ## Photo checker
 
@@ -100,6 +102,36 @@ the same way before switching anything on.
   or the gender cut-off changes the settings fingerprint, so everything is counted again.
 - Speed in performance mode: about 12–14 s per photo (stamp 2 s, people 6.5 s, male/female 3 s).
   A 2 min/photo run on 24 Nov was the machine, not the code.
+
+### Workbook geotag review: Swasti / ICICI (14–15 Dec)
+
+- **Data:** 112 batches, 3,194 learners, 444 photo links (448 sides), 483 photos from 4 ZIPs.
+  439 links matched a file exactly; 4 links point at files that don't exist; 1 batch has no links;
+  1 link is a folder of 2 photos.
+- **Two headcount fixes (shared code, `headcount.py` / `count_folder.py`):**
+  - Photos with **no stamp** no longer lose the default stamp regions (about 22% of the photo) to
+    the stamp filter. One photo went from 9 to 24 people (reviewer ~23).
+  - **Sideways content** (camera turned, file not rotated): if a 90° turn finds at least 3 faces
+    and twice as many as upright, the photo is counted turned. One photo went from 5 to 27
+    (reviewer ~25). 2 of 427 photos were turned. Cache entries record both checks, so only
+    affected photos are counted again.
+- **Cross-batch duplicates:** a photo already in the saved index took nearly all lookup votes for
+  itself, hiding matches in other batches on re-runs. This run's photos are now compared in a
+  fresh in-memory index first; two runs gave identical results.
+- **Rules set by Krishna on 15 Dec** after comparing with the reviewer (56 batches, 224 photos):
+
+  | Rule | Agreement with reviewer | Reviewer Match failed on headcount |
+  |---|---|---|
+  | headcount ±1, same position 60, cross-batch copies = Mismatch | 50% | 91 of 115 |
+  | headcount max(3, 10%) either way, same position 150, cross-batch = note | 62% | 57 of 115 |
+
+  The tool is within ±3 of the reviewer's "~N visible" on 36 of 65 photos (±5: 53); mean
+  difference −2.2. The reviewer accepts photos showing from about 81% of the learners up to +10,
+  and their "~N" is rounded to 5, so it can't settle the last few percent: a hand count of about
+  10 photos would.
+- **All 112 batches now:** Match 122, Mismatch 318, Missing 8 sides; 7 batches have all 4 sides
+  Match. 28 sides in 12 batches are byte-identical to another side of the same batch (5 of them
+  passed by the reviewer, listed for a check by eye).
 
 ### Known issues
 

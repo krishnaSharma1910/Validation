@@ -157,15 +157,20 @@ class HeadcountDetector:
 
     # ------------------------------------------------------------ stamp area
 
-    def exclude_rects(self, size: tuple[int, int], stamp_text_box: Rect | None) -> list[Rect]:
+    def exclude_rects(self, size: tuple[int, int], stamp_text_box: Rect | None,
+                      stamp_seen: bool = True) -> list[Rect]:
         """The stamp box and the map thumbnail to its left.
 
         Detections lying mostly inside these areas are ignored (see count()).
         When OCR located the stamp text we build the areas around it, so they
-        follow the stamp in cropped or differently framed photos. Otherwise the
-        fixed fractions from config are used.
+        follow the stamp in cropped or differently framed photos. When a stamp was
+        seen but not located, the fixed fractions from config are used. When no stamp
+        was seen at all (stamp_seen=False), nothing is excluded: on 15 Dec, 6 Swasti
+        photos without a stamp lost people sitting in the usual stamp area (one: 23 detections).
         """
         w, h = size
+        if stamp_text_box is None and not stamp_seen:
+            return []
         if stamp_text_box is None:
             return [(int(r["left"] * w), int(r["top"] * h), int(r["right"] * w), int(r["bottom"] * h))
                     for r in self.cfg["exclude_regions"]]
@@ -176,6 +181,46 @@ class HeadcountDetector:
         side = box[3] - box[1]
         thumb = (max(0, box[0] - int(side * 1.1)), box[1], box[0], box[3])
         return [box, thumb]
+
+    # ------------------------------------------------------------ sideways photos
+
+    def orientation_settings(self) -> dict:
+        return {"enabled": True, "min_faces": 3, "factor": 2.0} | (self.cfg.get("orientation") or {})
+
+    def orientation(self, img: Image.Image) -> int:
+        """0, 90 or 270: the turn (np.rot90 direction) that makes the people upright.
+
+        Some photos have the scene sideways while the GPS stamp is drawn upright (and EXIF has no
+        rotation), so the detectors miss almost everyone. Faces are counted at 0, 90 and 270
+        degrees (fast); a turned version wins only with at least `factor` times the faces and
+        at least `min_faces`."""
+        o = self.orientation_settings()
+        if not o["enabled"]:
+            return 0
+        bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+        n = {a: len(self.detect_faces(np.ascontiguousarray(np.rot90(bgr, k=a // 90)))) for a in (0, 90, 270)}
+        best = max((90, 270), key=lambda a: n[a])
+        return best if n[best] >= max(o["min_faces"], o["factor"] * n[0]) else 0
+
+    @staticmethod
+    def turn(img: Image.Image, exclude: list[Rect], angle: int) -> tuple[Image.Image, list[Rect]]:
+        """The photo turned by `angle`, with the excluded (stamp) areas greyed out first, so nothing
+        in them can be counted after turning; the turned photo needs no exclude areas."""
+        if angle == 0:
+            return img, exclude
+        arr = np.array(img).copy()
+        for x0, y0, x1, y1 in exclude:
+            arr[y0:y1, x0:x1] = 128
+        return Image.fromarray(np.ascontiguousarray(np.rot90(arr, k=angle // 90))), []
+
+    def count_photo(self, img: Image.Image, stamp_box: Rect | None, stamp_seen: bool = True,
+                    angle: int | None = None) -> tuple[HeadcountResult, list[Rect], Image.Image, int]:
+        """Exclude areas, orientation, count. Returns (result, exclude areas used, the image the boxes
+        refer to (turned if needed; annotate this one), angle). Pass `angle` to skip the orientation check."""
+        exclude = self.exclude_rects(img.size, stamp_box, stamp_seen)
+        angle = self.orientation(img) if angle is None else angle
+        used, exclude = self.turn(img, exclude, angle)
+        return self.count(used, exclude), exclude, used, angle
 
     # ------------------------------------------------------------ detectors
 

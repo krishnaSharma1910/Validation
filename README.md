@@ -194,6 +194,36 @@ again counts only new or changed photos (a renamed photo is still recognised), a
 run picks up where it stopped. Changing any headcount setting or model counts everything again.
 Add `--recount` to ignore the cache.
 
+## Reviewing a programme workbook's geotag photos (Swasti / ICICI)
+
+`swasti_review.py` checks the 4 side photos (Front / Back / Left / Right) linked from each batch in a
+programme's DA-format workbook and adds the tool's verdicts to a **copy** of it. The workbook and the
+photos stay in `real data/` (git-ignored); settings are in the `swasti:` section of `config.yaml`.
+
+```
+.venv\Scripts\python -X utf8 swasti_review.py zips "real data/<district>.zip" ... --extract   # test, then unzip photos only
+.venv\Scripts\python -X utf8 swasti_review.py map        # step 1: read the workbook, map each photo link to a file
+.venv\Scripts\python -X utf8 swasti_review.py check      # step 2: stamp, people, duplicates, verdicts (cached)
+.venv\Scripts\python -X utf8 swasti_review.py verdicts   # redo verdicts from the caches after changing thresholds
+.venv\Scripts\python -X utf8 swasti_review.py write --results-file   # step 3: copy with tool columns + results file
+.venv\Scripts\python -X utf8 swasti_review.py accuracy   # step 4: tool vs the reviewer's columns
+```
+
+- **Verdict per side:** Match, Mismatch (with every reason) or Missing (no link, or no file at the
+  link). A photo with no geotag stamp is a Mismatch, "no geotag stamp".
+- **Checks:** stamp date (both readings of a day/month-ambiguous Excel date), time window, weekday,
+  plus code vs printed lat/long, stamp PIN vs any learner's PIN, headcount (count minus 1 trainer
+  within max(3 people, 10% of learners), either way; under 70% worded "partial view"), sides that
+  are the same picture or shot from the same spot (150+ matching points), a side more than 200 m or
+  3 h from the others. Copies in other batches and EXIF findings are notes ("check: ..."), not
+  verdicts. A folder link takes the photo with the fewest problems.
+- **The copy:** 9 tool columns are inserted straight into the sheet's XML next to the last used
+  column; every other part of the file is copied byte for byte, so comments, formulas and
+  formatting survive. The copy is then checked cell by cell against the original; if anything
+  differs it stops, and `--results-file` gives a separate sheet (batch, unique ID, tool columns) to
+  look up instead.
+- The reviewer's own columns are never changed.
+
 ## The report
 
 - **Photos**: one row per photo, with:
