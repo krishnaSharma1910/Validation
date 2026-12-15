@@ -41,6 +41,14 @@ Two parts:
     are saved straight into a gitignored folder on the local machine. No data is
     sent to any cloud AI, browser agent or third party. The console shows counts only, never
     links or IDs. The checkers themselves still never download.
+  - *Exception: SharePoint photo links (approved by Krishna, 24 Nov 2026).* A separate helper,
+    `tools/fetch_from_links.py`, may download only the photos linked in a worksheet the user
+    names, through Microsoft Graph, signed in with **the user's own Microsoft 365 login**
+    (they sign in themselves in the browser; read-only scope `Files.Read.All`). The sign-in token
+    is cached only in the gitignored `cache/` folder, never printed or committed. Photos are saved
+    only into gitignored folders (`real data/...`). Nothing is uploaded or sent to any AI or third
+    party. The console shows counts and file names only, never links or IDs. The checkers
+    themselves still never contact SharePoint.
 - **Credentials:** never use credentials, keys or accounts you haven't explicitly been given. A
   key or account that Krishna or Akshit gives (e.g. by putting it in their `.env` and saying to
   use it) counts as given. If something needs a login, stop and ask. API keys live only in
@@ -95,6 +103,7 @@ How a change happens:
 | `evaluate_headcount.py` | Headcount accuracy harness, reviewer CSV merge, a/b/c comparison, `--set` overrides |
 | `count_folder.py` | Headcount + male/female for every photo in a folder (e.g. an unzipped SharePoint month folder); Excel + local HTML page |
 | `evaluate_gender.py` | Male/female split accuracy against an Excel's male/female columns; review CSV with `verified_male/female` |
+| `tools/fetch_from_links.py` | One-off helper: downloads the photos linked in a worksheet via Microsoft Graph with the user's own login (see the SharePoint exception) |
 | `doc_extract.py` | Document engine adapter: `local` (RapidOCR + table rebuild) and `sarvam` (disabled) |
 | `check_documents.py` | Document checks, Excel report, `--reference` accuracy |
 | `download_models.py` | Downloads the headcount and gender models into `models/` (checksums verified) |

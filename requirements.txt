@@ -9,3 +9,5 @@ pypdfium2==5.15.2
 PyYAML==6.0.3
 rapidocr==3.10.0
 sarvamai==0.1.46   # only for documents.engine: sarvam (cloud; off by default)
+msal==1.39.0       # only for tools/fetch_from_links.py (Microsoft sign-in, read-only)
+requests==2.34.2
