@@ -234,6 +234,7 @@ swasti:
     panchayat: Panchayat
     gender: Gender
     unique_id: Beneficiary Unique id
+    state: Beneficiary State
   sides:                                  # side -> header of its photo-link column
     Front: Geotagged Pictures Front Side
     Back: Geotagged Pictures Back Side
@@ -246,14 +247,29 @@ swasti:
     Right: [Geotag Right Side, Geotag Right Remarks]
   checks:
     time_window: ["07:00", "20:00"]       # stamp time must fall inside (inclusive)
-    pin_match: any_learner                # stamp PIN matches if equal to any learner's PIN in the batch
-                                          # (16 batches have more than one); "most_common" = stricter
+    # Location = STATE only (17 Dec, Krishna: PINs can differ a little and are not the source of truth).
+    # The state is read from the stamp's address text; if no state name is readable, from the stamp
+    # PIN's first two digits (India Post assigns them by state). It must equal the batch's
+    # Beneficiary State (case, spaces and punctuation ignored). A PIN difference is only a
+    # "check:" note.
+    location_by: state
+    state_from_pin_prefix:                # only the states of this programme; add more if needed
+      "60": Tamil Nadu                    # 605 also covers Puducherry
+      "61": Tamil Nadu
+      "62": Tamil Nadu
+      "63": Tamil Nadu
+      "64": Tamil Nadu
+      "67": Kerala
+      "68": Kerala                        # 682 55x also covers Lakshadweep
+      "69": Kerala
+    pin_match: any_learner                # for the PIN note: equal to any learner's PIN in the batch
     trainers_in_photo: 1                  # subtracted from the people counted
     # Headcount Match: people counted within max(people, share x learners) of the learners, either
-    # way (30 learners: 27-33). Set 15 Dec by Krishna; the tool is within +-3 of exact hand counts on
-    # 16/21 pilot photos, so +-1 measured mostly tool error. More than learners is a Mismatch for now.
-    headcount_tolerance_people: 3
-    headcount_tolerance_share: 0.10
+    # way. 17 Dec: flat +-2 (30 learners: 28-32), as the programme team asked (Krishna); share 0 turns
+    # the percentage off. (15 Dec it was max(3, 10%).) The tool is within +-3 of exact hand counts on
+    # 16/21 pilot photos, so some +-2 Mismatches are counting error. More than learners is a Mismatch too.
+    headcount_tolerance_people: 2
+    headcount_tolerance_share: 0
     partial_view_below: 0.70              # a headcount Mismatch under 70% of learners is worded "partial view"
     side_max_distance_m: 200              # a side further than this from the other three = flagged
     side_max_time_gap_h: 3                # a side taken this long from the other three = flagged

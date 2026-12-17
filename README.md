@@ -207,13 +207,15 @@ photos stay in `real data/` (git-ignored); settings are in the `swasti:` section
 .venv\Scripts\python -X utf8 swasti_review.py verdicts   # redo verdicts from the caches after changing thresholds
 .venv\Scripts\python -X utf8 swasti_review.py write --results-file   # step 3: copy with tool columns + results file
 .venv\Scripts\python -X utf8 swasti_review.py accuracy   # step 4: tool vs the reviewer's columns
+.venv\Scripts\python -X utf8 swasti_review.py report     # Excel report: tool copy of the Working Sheet + Tool vs Reviewer
 ```
 
 - **Verdict per side:** Match, Mismatch (with every reason) or Missing (no link, or no file at the
   link). A photo with no geotag stamp is a Mismatch, "no geotag stamp".
 - **Checks:** stamp date (both readings of a day/month-ambiguous Excel date), time window, weekday,
-  plus code vs printed lat/long, stamp PIN vs any learner's PIN, headcount (count minus 1 trainer
-  within max(3 people, 10% of learners), either way; under 70% worded "partial view"), sides that
+  plus code vs printed lat/long, location by **state only** (the state named on the stamp, or
+  from its PIN's first two digits, vs the batch's Beneficiary State; a differing PIN is only a note), headcount (count minus 1 trainer
+  within ±2 of the learners, either way, as the programme team asked; under 70% worded "partial view"), sides that
   are the same picture or shot from the same spot (150+ matching points), a side more than 200 m or
   3 h from the others. Copies in other batches and EXIF findings are notes ("check: ..."), not
   verdicts. A folder link takes the photo with the fewest problems.
@@ -222,6 +224,12 @@ photos stay in `real data/` (git-ignored); settings are in the `swasti:` section
   formatting survive. The copy is then checked cell by cell against the original; if anything
   differs it stops, and `--results-file` gives a separate sheet (batch, unique ID, tool columns) to
   look up instead.
+- **The report** (`report`): a copy of the workbook with every original sheet unchanged, plus
+  "Working Sheet (Tool)" right after the Working Sheet (an exact copy, with the tool's verdicts and
+  remarks in the reviewer's geotag columns, so its own Final Status formula recalculates from them)
+  and "Tool vs Reviewer" (rules, totals, agreement, every reviewed photo side by side). It is checked
+  part by part and cell by cell, and was opened and fully recalculated in Excel: every original sheet
+  gave the same values, and the tool sheet kept its merges, validation, colours, filter and protection.
 - The reviewer's own columns are never changed.
 
 ## The report

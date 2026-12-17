@@ -134,6 +134,7 @@ class SBatch:
     dates: list[DateReading]
     pins: collections.Counter   # PIN -> learners with it
     panchayats: int             # distinct panchayat values
+    states: collections.Counter = field(default_factory=collections.Counter)   # Beneficiary State -> learners
     links: dict[str, Link] = field(default_factory=dict)
 
     @property
@@ -180,10 +181,12 @@ def read_batches(cfg: dict) -> dict[str, SBatch]:
         readings, kind = date_readings(ws.cell(first, col["date"]).value)
         pins = collections.Counter(p for p in (_pin(ws.cell(r, col["pin"]).value) for r in rows) if p)
         panch = {str(ws.cell(r, col["panchayat"]).value or "").strip().lower() for r in rows} - {""}
+        states = collections.Counter(v for v in (str(ws.cell(r, col["state"]).value or "").strip() for r in rows)
+                                     if v) if "state" in col else collections.Counter()
         b = SBatch(number=number, first_row=first, rows=rows, learners=len(rows),
                    male=genders.get("male", 0), female=genders.get("female", 0),
                    gender_other=len(rows) - genders.get("male", 0) - genders.get("female", 0),
-                   date_raw_kind=kind, dates=readings, pins=pins, panchayats=len(panch))
+                   date_raw_kind=kind, dates=readings, pins=pins, panchayats=len(panch), states=states)
         for side, c in side_col.items():
             cell = ws.cell(first, c)
             text = cell.value
@@ -556,6 +559,35 @@ def _stamp_datetime(stamp) -> datetime | None:
     return None if m is None else datetime.combine(stamp.date, datetime.min.time()).replace(hour=m // 60, minute=m % 60)
 
 
+INDIAN_STATES = [
+    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh", "Goa", "Gujarat", "Haryana",
+    "Himachal Pradesh", "Jharkhand", "Karnataka", "Kerala", "Madhya Pradesh", "Maharashtra", "Manipur",
+    "Meghalaya", "Mizoram", "Nagaland", "Odisha", "Punjab", "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana",
+    "Tripura", "Uttar Pradesh", "Uttarakhand", "West Bengal", "Andaman and Nicobar Islands", "Chandigarh",
+    "Dadra and Nagar Haveli and Daman and Diu", "Delhi", "Jammu and Kashmir", "Ladakh", "Lakshadweep",
+    "Puducherry"]
+
+
+def _state_key(s: str) -> str:
+    """'Tamil Nadu', 'TAMILNADU', 'Tamil-Nadu' -> 'tamilnadu'."""
+    return re.sub(r"[^a-z]", "", (s or "").lower())
+
+
+def stamp_state(st, sc: dict) -> tuple[str | None, str]:
+    """(state, 'name' | 'pin') from the stamp: the state name in its place/address text (the last one
+    named, as the address ends with 'State, India'), else from the PIN's first two digits."""
+    text = _state_key(f"{st.place or ''} {st.address or ''}")
+    found = [(text.rfind(_state_key(s)), s) for s in INDIAN_STATES if _state_key(s) in text]
+    # a longer name wins over one inside it at the same place (e.g. 'Andhra Pradesh' vs 'Pradesh' names)
+    if found:
+        return max(found, key=lambda x: (x[0] + len(_state_key(x[1])), len(x[1])))[1], "name"
+    if st.pin:
+        s = (sc.get("state_from_pin_prefix") or {}).get(st.pin[:2])
+        if s:
+            return s, "pin"
+    return None, ""
+
+
 def photo_findings(pd: PhotoData, b: SBatch, cfg: dict, main_cfg: dict):
     """(date item, problems, notes, count) for one photo on its own (no comparison with other sides)."""
     from check_photos import WEEKDAYS, _time_to_minutes, check_plus_code, exif_gps_distance_m, exif_time_diff_minutes
@@ -598,12 +630,22 @@ def photo_findings(pd: PhotoData, b: SBatch, cfg: dict, main_cfg: dict):
             if pc.status != "PASS" and "m from the printed" in pc.reason:
                 dist = re.search(r"([\d,]+) m from the printed", pc.reason).group(1)
                 problems.append(("stamp", f"plus code {dist} m from printed lat/long (edited or misread)"))
-        # PIN
+        # location: the state (17 Dec); the PIN is only a note
+        want = {_state_key(s): s for s in b.states}
+        state, via = stamp_state(st, sc)
+        if not want:
+            notes.append("no state in sheet")
+        elif state is None:
+            problems.append(("stamp", "state not readable on stamp"))
+        elif _state_key(state) not in want:
+            problems.append(("location", f"location mismatch: stamp state {state} vs batch state "
+                                         + "/".join(b.states)))
+        else:
+            date_item = "; ".join(x for x in (date_item, "State OK" + (" (from the stamp PIN)" if via == "pin" else "")) if x)
         if st.pin is None:
-            problems.append(("stamp", "stamp PIN unreadable"))
+            notes.append("stamp PIN unreadable")
         elif st.pin not in b.pins if sc.get("pin_match") == "any_learner" else st.pin != b.pin:
-            others = "/".join(p for p, _ in b.pins.most_common())
-            problems.append(("location", f"location mismatch: stamp PIN {st.pin} vs batch PIN {others}"))
+            notes.append(f"stamp PIN {st.pin} vs batch PIN {'/'.join(p for p, _ in b.pins.most_common())}")
         if st.latitude is None or st.longitude is None:
             notes.append("lat/long unreadable")
         # EXIF (FLAG-only by project rule: notes, never a Mismatch on its own)
@@ -763,8 +805,8 @@ def evaluate(batches, mapped, photos: dict[str, PhotoData], cfg, main_cfg, dups)
             r.verdict = "Mismatch" if problems else "Match"
             items = [date_item] if date_item else []
             items += [t for _, t in problems]
-            if not problems and count is not None:
-                items.append(f"{count} visible vs {b.learners} learners")
+            if count is not None and not any(c == "headcount" for c, _ in problems):
+                items.append(f"{count} visible vs {b.learners} learners")   # like the reviewer's "~N visible"
             if pd.angle:
                 items.append(f"photo content sideways, counted turned {pd.angle}°")
             if len(r.photos) > 1:
@@ -1115,6 +1157,397 @@ def write_results_file(out_dir: Path, by_batch, rows) -> None:
     print(f"Separate results file (batch number, unique id, tool columns): {out.relative_to(ROOT)}")
 
 
+# ---------------------------------------------------------------- report: tool copy of the Working Sheet
+
+TOOL_SHEET = "Working Sheet (Tool)"
+CMP_SHEET = "Tool vs Reviewer"
+SIDES = ["Front", "Back", "Left", "Right"]
+NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+WS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+WS_CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+
+
+def verdict_columns(cfg: dict) -> dict[str, tuple[str, str]]:
+    """Side -> (verdict column, remark column) letters of the reviewer's columns, from the row-2 headers."""
+    wb = openpyxl.load_workbook(cfg["workbook"], read_only=True)
+    ws = wb[cfg["working_sheet"]]
+    sub = [str(v).strip() if v else "" for v in next(ws.iter_rows(min_row=2, max_row=2, values_only=True))]
+    wb.close()
+    return {s: (col_letters(sub.index(v) + 1), col_letters(sub.index(r) + 1))
+            for s, (v, r) in cfg["manual_columns"].items()}
+
+
+def replace_cells(xml: str, cells: dict[int, dict[str, str]]) -> tuple[str, dict]:
+    """Set `cells[row][col] = text` as inline strings, keeping each cell's own style. Every target cell
+    must already exist in the sheet (so its formatting is the original's). Returns (xml, {(col,row): style})."""
+    styles = {}
+
+    def fix_row(m):
+        open_tag, r, body, close = m.group(1), int(m.group(2)), m.group(3), m.group(4)
+        new = cells.get(r)
+        if not new:
+            return m.group(0)
+        parts = [(c.group(1), c.group(0)) for c in CELL_RE.finditer(body)]
+        if "".join(p for _, p in parts) != body:
+            raise SystemExit(f"Row {r}: unexpected XML inside the row; nothing written.")
+        seen = set()
+        out = []
+        for col, p in parts:
+            if col in new:
+                st = (re.search(r'^<c [^>]*?\bs="(\d+)"', p) or [None, None])[1]
+                styles[(col, r)] = st
+                out.append(_inline_cell(f"{col}{r}", new[col], st) if new[col] else
+                           (f'<c r="{col}{r}" s="{st}"/>' if st else f'<c r="{col}{r}"/>'))
+                seen.add(col)
+            else:
+                out.append(p)
+        if set(new) - seen:
+            raise SystemExit(f"Row {r}: target cell(s) {sorted(set(new) - seen)} missing; nothing written.")
+        return open_tag + "".join(out) + close
+
+    head, sep, rest = xml.partition("<sheetData>")
+    data, sep2, tail = rest.partition("</sheetData>")
+    data = ROW_RE.sub(fix_row, data)
+    missing = set(cells) - {r for _, r in styles}
+    if missing:
+        raise SystemExit(f"{len(missing)} target row(s) don't exist in the sheet XML; nothing written.")
+    return head + sep + data + sep2 + tail, styles
+
+
+def _new_uids(xml: str) -> str:
+    import uuid
+    return re.sub(r'xr:uid="\{[0-9A-Fa-f-]+\}"', lambda _: f'xr:uid="{{{str(uuid.uuid4()).upper()}}}"', xml)
+
+
+def _cell(ref: str, v, style: str | None) -> str:
+    s = f' s="{style}"' if style else ""
+    if isinstance(v, bool) or v is None or v == "":
+        return ""
+    if isinstance(v, (int, float)):
+        return f'<c r="{ref}"{s}><v>{v}</v></c>'
+    return _inline_cell(ref, str(v), style)
+
+
+def comparison_sheet(rows: list[list], styles: dict[int, str], widths: list[float], table_header: int,
+                     n_cols: int) -> str:
+    """A plain sheet: rows of values; styles[row] = style index for that whole row (title, header...)."""
+    body = []
+    for i, vals in enumerate(rows, 1):
+        st = styles.get(i, styles.get(0))
+        cs = "".join(_cell(f"{col_letters(j)}{i}", v, st) for j, v in enumerate(vals, 1))
+        body.append(f'<row r="{i}">{cs}</row>' if cs else f'<row r="{i}"/>')
+    last = len(rows)
+    cols = "".join(f'<col min="{j}" max="{j}" width="{w}" customWidth="1"/>' for j, w in enumerate(widths, 1))
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            f'<worksheet xmlns="{NS_MAIN}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheetPr><tabColor rgb="FF1F4E78"/></sheetPr>'
+            f'<dimension ref="A1:{col_letters(n_cols)}{last}"/>'
+            f'<sheetViews><sheetView workbookViewId="0"><pane ySplit="{table_header}" topLeftCell="A{table_header + 1}" '
+            'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+            '<sheetFormatPr defaultRowHeight="14.5"/>'
+            f'<cols>{cols}</cols><sheetData>{"".join(body)}</sheetData>'
+            f'<autoFilter ref="A{table_header}:{col_letters(n_cols)}{last}"/>'
+            '<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>')
+
+
+def comparison_rows(results, manual, cfg) -> tuple[list[list], dict[int, str], int]:
+    """Rows of the Tool vs Reviewer sheet, the row -> kind map (title / head / text), and the table header row."""
+    from datetime import date
+    sc = cfg["checks"]
+    rows, kind = [], {}
+    def add(vals, k="text"):
+        rows.append(vals)
+        kind[len(rows)] = k
+    by_key = {(r.batch, r.side): r for r in results}
+    tol = (f"±{sc['headcount_tolerance_people']} people" if not sc["headcount_tolerance_share"] else
+           f"within {sc['headcount_tolerance_people']} people or {sc['headcount_tolerance_share']:.0%} of learners, whichever is larger")
+    add(["Tool review of the geotag photos: tool vs reviewer"], "title")
+    add([f"Made {date.today():%d %b %Y} by swasti_review.py from this workbook and the photos its links point to. "
+         f"The original Working Sheet is unchanged; the tool's verdicts are in '{TOOL_SHEET}', columns BA-BH."])
+    add([])
+    add(["Rules used", ""], "head")
+    for name, text in [
+        ("Verdict", "Match = no problem found. Mismatch = at least one problem (all listed in the remark). "
+                    "Missing = no photo link in the sheet, or no file at the linked path."),
+        ("Stamp", "No geotag stamp, or its date / time / state unreadable = Mismatch."),
+        ("Date and time", f"Stamp date = training date (both readings of a day/month-ambiguous date accepted); "
+                          f"time between {sc['time_window'][0]} and {sc['time_window'][1]}; weekday; plus code agrees with the printed lat/long."),
+        ("Location", "State only: the state on the stamp (its address, or if unreadable the PIN's first two digits) "
+                     "= the batch's Beneficiary State. PINs and place names are not used for the verdict."),
+        ("Headcount", f"People counted minus {sc['trainers_in_photo']} trainer, {tol} of the learners in the sheet, "
+                      f"either way (more people than learners is a Mismatch too). Under {sc['partial_view_below']:.0%} "
+                      "of learners is worded 'partial view'. Counts are the tool's; it is within ±3 of exact hand "
+                      "counts on 16 of 21 pilot photos, so some headcount Mismatches are counting error."),
+        ("Sides", f"Two sides that are the same file, the same picture, or shot from the same spot "
+                  f"({sc['side_same_position_inliers']}+ matching points) = Mismatch. A side more than "
+                  f"{sc['side_max_distance_m']} m or {sc['side_max_time_gap_h']} h from the other sides = Mismatch."),
+        ("Notes ('check: ...')", "A stamp PIN that differs from the learners' PINs, copies of the photo in another "
+                                 "batch and EXIF findings are listed for a check, not counted as a Mismatch."),
+    ]:
+        add([name, text])
+    add([])
+    v = collections.Counter(r.verdict for r in results)
+    per_batch = collections.defaultdict(list)
+    for r in results:
+        per_batch[r.batch].append(r.verdict)
+    add([f"All {len(per_batch)} batches ({len(results)} sides)", ""], "head")
+    add(["Match", v["Match"]]); add(["Mismatch", v["Mismatch"]]); add(["Missing", v["Missing"]])
+    add(["Batches with all 4 sides Match", sum(all(x == "Match" for x in vs) for vs in per_batch.values())])
+    cats = collections.Counter(c for r in results for c in {c for c, _ in r.problems})
+    for c in CATEGORIES:
+        if cats[c]:
+            add([f"Sides with a {c} problem", cats[c]])
+    add([])
+    pairs = [(k, manual[k], by_key[k]) for k in manual if k in by_key]
+    agree = sum(1 for _, (mv, _), r in pairs if mv == r.verdict)
+    labels = ["Match", "Mismatch", "Missing"]
+    add([f"Tool vs reviewer: {len({k[0] for k, _, _ in pairs})} reviewed batches, {len(pairs)} photos", ""], "head")
+    add(["Verdicts agree", f"{agree} of {len(pairs)} ({100 * agree / len(pairs):.0f}%)"])
+    add(["Reviewer (rows) / tool (columns)"] + labels, "head")
+    for mv in labels:
+        add([f"Reviewer {mv}"] + [sum(1 for _, (m, _), r in pairs if m == mv and r.verdict == tv) for tv in labels])
+    hc = [(int(VISIBLE_RE.search(mr).group(1)), r.count) for _, (_, mr), r in pairs
+          if VISIBLE_RE.search(mr) and r.count is not None]
+    if hc:
+        d = [t - m for m, t in hc]
+        add([f"Headcount, {len(hc)} photos with a reviewer '~N visible'",
+             f"tool within ±2 of the reviewer on {sum(abs(x) <= 2 for x in d)}, within ±3 on {sum(abs(x) <= 3 for x in d)}; "
+             f"mean difference {sum(d) / len(d):+.1f} (+ = tool counts more)"])
+    add([])
+    add(["Every reviewed photo (disagreements first). Reviewer columns copied from the Working Sheet as they are."])
+    header = len(rows) + 1
+    add(["Batch Number", "Side", "Reviewer", "Tool", "Same verdict", "Learners", "Tool count (trainer excluded)",
+         "Reviewer ~N visible", "Reviewer remark", "Tool remark"], "head")
+    order = sorted(pairs, key=lambda p: (p[1][0] == p[2].verdict, p[0][0], SIDES.index(p[0][1])))
+    for (b, s), (mv, mr), r in order:
+        m = VISIBLE_RE.search(mr or "")
+        add([b, s, mv, r.verdict, "Yes" if mv == r.verdict else "No", r.learners,
+             r.count if r.count is not None else "", int(m.group(1)) if m else "", mr, r.remark])
+    return rows, kind, header
+
+
+def build_report(src: Path, out: Path, cfg: dict, results, manual) -> dict:
+    """Copy of the workbook: every part as it is, plus TOOL_SHEET (an exact copy of the Working Sheet
+    with the tool's verdicts in the reviewer's columns) after the Working Sheet, and CMP_SHEET last."""
+    import zipfile
+    by_batch = collections.defaultdict(dict)
+    for r in results:
+        by_batch[r.batch][r.side] = r
+    rows = working_rows(cfg)
+    vcols = verdict_columns(cfg)
+    targets: dict[int, dict[str, str]] = {}
+    for b, rs in by_batch.items():
+        if b not in rows:
+            raise SystemExit(f"batch {b} not found in the Working Sheet; nothing written.")
+        vals = {}
+        for s in SIDES:
+            r = rs.get(s)
+            vals[vcols[s][0]] = r.verdict if r else ""
+            vals[vcols[s][1]] = r.remark if r else ""
+        for row, _ in rows[b]:
+            targets[row] = vals
+    with zipfile.ZipFile(src) as zin:
+        names = zin.namelist()
+        part = sheet_part(zin, cfg["working_sheet"])
+        wb_xml = zin.read("xl/workbook.xml").decode("utf-8")
+        rels = zin.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+        ct = zin.read("[Content_Types].xml").decode("utf-8")
+        app = zin.read("docProps/app.xml").decode("utf-8")
+        ws_xml = zin.read(part).decode("utf-8")
+        styles_xml = zin.read("xl/styles.xml").decode("utf-8")
+
+        # --- the tool sheet: same XML, not tab-selected (two selected tabs = grouped sheets), new revision ids
+        tool_xml = _new_uids(ws_xml.replace(' tabSelected="1"', "", 1))
+        tool_xml, kept_styles = replace_cells(tool_xml, targets)
+
+        # --- the comparison sheet, styled with the workbook's own header / text styles
+        cmp_rows, kinds, header = comparison_rows(results, manual, cfg)
+        st_of = lambda ref: re.search(r'<c r="' + ref + r'"[^>]*?\bs="(\d+)"', ws_xml).group(1)
+        style_map = {"title": st_of("BA1"), "head": st_of("BA2"), "text": st_of(f"BA{cfg['first_data_row']}")}
+        cmp_xml = comparison_sheet(cmp_rows, {i: style_map[k] for i, k in kinds.items()},
+                                   [28, 9, 11, 11, 9, 9, 12, 12, 70, 90], header, 10)
+
+        # --- register both sheets
+        n = 1
+        while f"xl/worksheets/sheet{n}.xml" in names:
+            n += 1
+        p_tool, p_cmp = f"xl/worksheets/sheet{n}.xml", f"xl/worksheets/sheet{n + 1}.xml"
+        rid_n = max(int(x) for x in re.findall(r'Id="rId(\d+)"', rels)) + 1
+        rid_tool, rid_cmp = f"rId{rid_n}", f"rId{rid_n + 1}"
+        sid = max(int(x) for x in re.findall(r'<sheet [^>]*sheetId="(\d+)"', wb_xml)) + 1
+        sheets = re.findall(r"<sheet [^>]*/>", wb_xml)
+        sheet_names = [re.search(r'name="([^"]+)"', s_).group(1) for s_ in sheets]
+        if TOOL_SHEET in sheet_names or CMP_SHEET in sheet_names:
+            raise SystemExit("the workbook already has a tool sheet; nothing written.")
+        pos = sheet_names.index(cfg["working_sheet"])
+        new_names = sheet_names[:pos + 1] + [TOOL_SHEET] + sheet_names[pos + 1:] + [CMP_SHEET]
+        tool_tag = f'<sheet name="{TOOL_SHEET}" sheetId="{sid}" r:id="{rid_tool}"/>'
+        cmp_tag = f'<sheet name="{CMP_SHEET}" sheetId="{sid + 1}" r:id="{rid_cmp}"/>'
+        new_wb = wb_xml.replace(sheets[pos], sheets[pos] + tool_tag, 1).replace("</sheets>", cmp_tag + "</sheets>", 1)
+        # sheet-local names (the filters) point at sheets by position: shift the ones after the insert
+        new_wb = re.sub(r'localSheetId="(\d+)"', lambda m: f'localSheetId="{int(m.group(1)) + (int(m.group(1)) > pos)}"',
+                        new_wb)
+        ws_filter = re.search(r'<definedName name="_xlnm._FilterDatabase" localSheetId="' + str(pos) +
+                              r'" hidden="1">([^<]*)</definedName>', new_wb)
+        extra_names = ""
+        if ws_filter:
+            ref = ws_filter.group(1).replace(f"'{cfg['working_sheet']}'!", f"'{TOOL_SHEET}'!")
+            extra_names += f'<definedName name="_xlnm._FilterDatabase" localSheetId="{pos + 1}" hidden="1">{ref}</definedName>'
+        extra_names += (f'<definedName name="_xlnm._FilterDatabase" localSheetId="{len(new_names) - 1}" hidden="1">'
+                        f"'{CMP_SHEET}'!$A${header}:$J${len(cmp_rows)}</definedName>")
+        if "</definedNames>" in new_wb:
+            new_wb = new_wb.replace("</definedNames>", extra_names + "</definedNames>", 1)
+        else:
+            new_wb = new_wb.replace("</sheets>", "</sheets><definedNames>" + extra_names + "</definedNames>", 1)
+        new_rels = rels.replace("</Relationships>",
+                                f'<Relationship Id="{rid_tool}" Type="{WS_TYPE}" Target="worksheets/sheet{n}.xml"/>'
+                                f'<Relationship Id="{rid_cmp}" Type="{WS_TYPE}" Target="worksheets/sheet{n + 1}.xml"/>'
+                                "</Relationships>", 1)
+        new_ct = ct.replace("</Types>", f'<Override PartName="/{p_tool}" ContentType="{WS_CT}"/>'
+                                        f'<Override PartName="/{p_cmp}" ContentType="{WS_CT}"/></Types>', 1)
+        new_app = re.sub(r"(<vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt:variant><vt:i4>)\d+(</vt:i4>)",
+                         lambda m: m.group(1) + str(len(new_names)) + m.group(2), app, count=1)
+        new_app = re.sub(r'<TitlesOfParts><vt:vector size="\d+" baseType="lpstr">.*?</vt:vector></TitlesOfParts>',
+                         lambda m: f'<TitlesOfParts><vt:vector size="{len(new_names)}" baseType="lpstr">'
+                                   + "".join(f"<vt:lpstr>{_xml_text(x)}</vt:lpstr>" for x in new_names)
+                                   + "</vt:vector></TitlesOfParts>", new_app, count=1, flags=re.S)
+        changed = {"xl/workbook.xml": new_wb, "xl/_rels/workbook.xml.rels": new_rels,
+                   "[Content_Types].xml": new_ct, "docProps/app.xml": new_app}
+        with zipfile.ZipFile(out, "w") as zout:
+            for info in zin.infolist():                               # same parts, same order, then the new two
+                data = changed[info.filename].encode("utf-8") if info.filename in changed else zin.read(info.filename)
+                zout.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+            zout.writestr(p_tool, tool_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+            zout.writestr(p_cmp, cmp_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    return {"part": part, "p_tool": p_tool, "p_cmp": p_cmp, "targets": targets, "pos": pos,
+            "new_names": new_names, "sheet_names": sheet_names, "changed": set(changed), "n_rows": len(cmp_rows),
+            "styles": kept_styles}
+
+
+def verify_report(src: Path, out: Path, info: dict, cfg: dict) -> list[str]:
+    """Independent checks of the report file; returns the problems found (empty = all good)."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+    problems = []
+    with zipfile.ZipFile(src) as a, zipfile.ZipFile(out) as b:
+        na, nb = a.namelist(), b.namelist()
+        if nb != na + [info["p_tool"], info["p_cmp"]]:
+            problems.append("list of parts is not the original's plus the two new sheets")
+        for n in na:
+            if n not in info["changed"] and a.read(n) != b.read(n):
+                problems.append(f"part changed: {n}")
+        for n in list(info["changed"]) + [info["p_tool"], info["p_cmp"]]:
+            try:
+                ET.fromstring(b.read(n))
+            except ET.ParseError as e:
+                problems.append(f"{n} is not well-formed XML ({e})")
+        # workbook.xml: only the two <sheet> entries and the filter names added, sheet-local names re-pointed
+        wa, wbx = a.read("xl/workbook.xml").decode(), b.read("xl/workbook.xml").decode()
+        cut = lambda x: re.sub(r"<sheets>.*</sheets>|<definedNames>.*</definedNames>", "", x, flags=re.S)
+        if cut(wa) != cut(wbx):
+            problems.append("workbook settings outside the sheet list / names changed")
+        names_b = [re.search(r'name="([^"]+)"', t).group(1) for t in re.findall(r"<sheet [^>]*/>", wbx)]
+        if names_b != info["new_names"]:
+            problems.append("sheet order is not as planned")
+        tags_a = re.findall(r"<sheet [^>]*/>", wa)
+        tags_b = re.findall(r"<sheet [^>]*/>", wbx)
+        if [t for t in tags_b if TOOL_SHEET not in t and CMP_SHEET not in t] != tags_a:
+            problems.append("an original sheet entry changed")
+        def local_names(x, order):
+            return sorted((order[int(m.group(1))], m.group(2)) for m in
+                          re.finditer(r'<definedName name="_xlnm._FilterDatabase" localSheetId="(\d+)" hidden="1">([^<]*)<', x))
+        la, lb = local_names(wa, info["sheet_names"]), local_names(wbx, names_b)
+        if [x for x in lb if x[0] not in (TOOL_SHEET, CMP_SHEET)] != la:
+            problems.append("an original filter name no longer points at its own sheet")
+        other_a = re.sub(r'<definedName name="_xlnm._FilterDatabase"[^>]*>[^<]*</definedName>', "", wa)
+        other_b = re.sub(r'<definedName name="_xlnm._FilterDatabase"[^>]*>[^<]*</definedName>', "", wbx)
+        if cut(other_a) != cut(other_b) or re.findall(r"<definedName [^>]*>[^<]*</definedName>", other_a) != \
+                re.findall(r"<definedName [^>]*>[^<]*</definedName>", other_b):
+            problems.append("other defined names changed")
+        ra = set(re.findall(r"<Relationship [^>]*/>", a.read("xl/_rels/workbook.xml.rels").decode()))
+        rb = set(re.findall(r"<Relationship [^>]*/>", b.read("xl/_rels/workbook.xml.rels").decode()))
+        if not ra <= rb or len(rb - ra) != 2:
+            problems.append("workbook relationships: not the original plus two")
+        if "tabSelected" in b.read(info["p_tool"]).decode():
+            problems.append("tool sheet is tab-selected (would group with the Working Sheet)")
+        # tool sheet vs Working Sheet, XML level
+        xa, xt = a.read(info["part"]).decode(), b.read(info["p_tool"]).decode()
+    norm = lambda x: re.sub(r'xr:uid="\{[^}]+\}"', 'xr:uid=""', x.replace(' tabSelected="1"', "", 1))
+    strip = lambda x: re.sub(r"<sheetData>.*</sheetData>", "", x, flags=re.S)
+    if strip(norm(xa)) != strip(norm(xt)):
+        problems.append("tool sheet: settings outside the cells differ (formatting, merges, validation, filter...)")
+    if re.findall(r"<row [^>]*>", xa) != re.findall(r"<row [^>]*>", xt):
+        problems.append("tool sheet: row settings differ")
+    ca = {(m.group(1), int(m.group(2))): m.group(0) for m in CELL_RE.finditer(xa)}
+    ct_ = {(m.group(1), int(m.group(2))): m.group(0) for m in CELL_RE.finditer(xt)}
+    tgt = {(c, r) for r, cols in info["targets"].items() for c in cols}
+    if set(ca) != set(ct_):
+        problems.append("tool sheet: cells added or removed")
+    diff = [k for k in ca if k not in tgt and ca[k] != ct_.get(k)]
+    if diff:
+        problems.append(f"tool sheet: {len(diff)} cell(s) outside the tool columns differ")
+    style = lambda x: (re.search(r'^<c [^>]*?\bs="(\d+)"', x) or [None, None])[1]
+    if any(style(ca[k]) != style(ct_[k]) for k in tgt):
+        problems.append("tool sheet: a tool cell lost its original formatting")
+    # read back with openpyxl: originals identical, tool sheet = Working Sheet except the tool cells
+    try:
+        wa = openpyxl.load_workbook(src, read_only=True)
+        wb2 = openpyxl.load_workbook(out, read_only=True)
+        if wb2.sheetnames != info["new_names"]:
+            problems.append("openpyxl sees a different sheet list")
+        val = lambda v: (type(v).__name__, getattr(v, "ref", None), v.text) if hasattr(v, "text") else v
+        diffs = 0
+        for name in info["sheet_names"]:
+            for x, y in zip(wa[name].iter_rows(values_only=True), wb2[name].iter_rows(values_only=True)):
+                diffs += sum(1 for i in range(max(len(x), len(y))) if val(x[i] if i < len(x) else None) != val(y[i] if i < len(y) else None))
+        if diffs:
+            problems.append(f"{diffs} original value(s) read differently")
+        want = {(col_num(c), r): t for r, cols in info["targets"].items() for c, t in cols.items()}
+        bad_other = bad_tool = 0
+        for r, (x, y) in enumerate(zip(wa[cfg["working_sheet"]].iter_rows(values_only=True),
+                                       wb2[TOOL_SHEET].iter_rows(values_only=True)), 1):
+            for i in range(max(len(x), len(y))):
+                vy = y[i] if i < len(y) else None
+                if (i + 1, r) in want:
+                    bad_tool += (vy or "") != want[(i + 1, r)]
+                else:
+                    bad_other += val(x[i] if i < len(x) else None) != val(vy)
+        if bad_other:
+            problems.append(f"tool sheet: {bad_other} value(s) outside the tool columns differ from the Working Sheet")
+        if bad_tool:
+            problems.append(f"tool sheet: {bad_tool} tool cell(s) not as intended")
+        n_cmp = sum(1 for _ in wb2[CMP_SHEET].iter_rows())
+        if n_cmp != info["n_rows"]:
+            problems.append(f"{CMP_SHEET}: {n_cmp} rows read back, {info['n_rows']} written")
+    except Exception as e:
+        problems.append(f"report could not be read back ({type(e).__name__}: {e})")
+    finally:
+        for w in ("wa", "wb2"):
+            if w in locals():
+                locals()[w].close()
+    return problems
+
+
+def cmd_report(args, cfg: dict) -> None:
+    from datetime import datetime as _dt
+    results = load_results()
+    manual = manual_reviews(cfg)
+    src = cfg["workbook"]
+    out_dir = ROOT / "reports" / "swasti"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{src.stem}_tool_report_{_dt.now():%Y%m%d_%H%M}.xlsx"
+    info = build_report(src, out, cfg, results, manual)
+    print(f"Wrote {out.relative_to(ROOT)}: sheets {', '.join(info['new_names'])}")
+    print(f"  '{TOOL_SHEET}': tool verdicts and remarks in the reviewer's columns on {len(info['targets'])} learner rows "
+          f"({len({r.batch for r in results})} batches); '{CMP_SHEET}': {info['n_rows']} rows")
+    problems = verify_report(src, out, info, cfg)
+    print("Check of the report: " + ("all original sheets and parts unchanged; tool sheet identical to the Working "
+                                     "Sheet except the tool cells; values read back as intended" if not problems
+                                     else "PROBLEMS: " + "; ".join(problems)))
+    if problems:
+        raise SystemExit(1)
+
+
 # ---------------------------------------------------------------- step 4: accuracy on the reviewed batches
 
 # Problem phrases in the reviewer's remarks, by cause (first match per category counts).
@@ -1302,6 +1735,8 @@ def main():
     w = sub.add_parser("write", help="Step 3: copy the workbook and append the tool columns to Working Sheet")
     w.add_argument("--results-file", action="store_true", help="also write a separate results file")
     sub.add_parser("accuracy", help="Step 4: tool vs the reviewer on the manually reviewed batches")
+    sub.add_parser("report", help="Excel report: copy of the workbook with a tool copy of the Working Sheet "
+                   "and a Tool vs Reviewer sheet, verified")
     v = sub.add_parser("verdicts", help="redo step 2's verdicts from cached photo data (after changing thresholds)")
     v.add_argument("--batches", type=int, help=argparse.SUPPRESS)
     z = sub.add_parser("zips", help="test the district ZIPs (and --extract them into swasti.photos_dir)")
@@ -1315,6 +1750,8 @@ def main():
         cmd_check(args, cfg)
     elif args.cmd == "accuracy":
         cmd_accuracy(args, cfg)
+    elif args.cmd == "report":
+        cmd_report(args, cfg)
     elif args.cmd == "verdicts":
         cmd_check(args, cfg)                     # everything comes from the caches: fast
     elif args.cmd == "write":

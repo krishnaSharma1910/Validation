@@ -124,14 +124,27 @@ the same way before switching anything on.
   |---|---|---|
   | headcount ±1, same position 60, cross-batch copies = Mismatch | 50% | 91 of 115 |
   | headcount max(3, 10%) either way, same position 150, cross-batch = note | 62% | 57 of 115 |
+  | headcount flat ±2 (17 Dec), rest as above | 53% | 80 of 115 |
 
   The tool is within ±3 of the reviewer's "~N visible" on 36 of 65 photos (±5: 53); mean
   difference −2.2. The reviewer accepts photos showing from about 81% of the learners up to +10,
   and their "~N" is rounded to 5, so it can't settle the last few percent: a hand count of about
   10 photos would.
-- **All 112 batches now:** Match 122, Mismatch 318, Missing 8 sides; 7 batches have all 4 sides
-  Match. 28 sides in 12 batches are byte-identical to another side of the same batch (5 of them
-  passed by the reviewer, listed for a check by eye).
+- **17 Dec: flat ±2** (programme team's rule; Krishna). Agreement with the reviewer 53%; reviewer
+  Match failed on headcount 80 of 115. New `report` command: workbook copy with a tool copy of the
+  Working Sheet and a Tool vs Reviewer sheet, verified in Excel. In the tool copy, Final Status (a
+  formula over all checks) moves from Clean to Clarification on 421 learner rows in 15 batches.
+- **17 Dec: location by state only** (Krishna: PINs can differ a little and are not the source of
+  truth). The state is read from the stamp address (405 of 421 readable stamps name it), else from
+  the PIN's first two digits; a differing PIN is a "check:" note. Location problems went from 122
+  sides to 4 (one batch whose sheet says Tamil Nadu with an Idukki district; its stamps say Kerala),
+  plus 6 sides more than 200 m from the others. Agreement with the reviewer 49%: the reviewer also
+  flagged PIN / place-name differences inside the same state (14 photos).
+- **All 112 batches, ±2 and state only:** Match 119, Mismatch 321, Missing 8 sides; 1 batch has all
+  4 sides Match. Before the state change: Match 82, Mismatch 358. Under the 15 Dec rule: Match
+  122, Mismatch 318, with 7 batches all Match.
+- 28 sides in 12 batches are byte-identical to another side of the same batch (5 of them passed
+  by the reviewer, listed for a check by eye).
 
 ### Known issues
 
